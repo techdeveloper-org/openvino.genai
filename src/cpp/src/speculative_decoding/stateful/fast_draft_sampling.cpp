@@ -11,6 +11,21 @@
 
 #include "openvino/core/except.hpp"
 
+#if !defined(ARC_FDS_FORCE_SCALAR) && \
+    (defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))
+#    define ARC_FDS_SSE2 1
+#    include <emmintrin.h>
+#endif
+
+// Contracting a*b+c into an FMA would change rounding; every expression in this file is meant as written.
+#if defined(_MSC_VER) && !defined(__clang__)
+#    pragma fp_contract(off)
+#elif defined(__clang__)
+#    pragma STDC FP_CONTRACT OFF
+#elif defined(__GNUC__)
+#    pragma GCC optimize("fp-contract=off")
+#endif
+
 namespace ov {
 namespace genai {
 namespace speculative_sampling {
@@ -38,6 +53,14 @@ constexpr double kMonotoneSlack = 0x1p-40;
 constexpr double kMinTrustedProbability = 0x1p-1022;
 constexpr size_t kRadixSelectMinDivisor = 16;
 constexpr size_t kLargeSelection = 16384;
+constexpr size_t kArgChunk = 512;
+constexpr size_t kRadixSortMinCandidates = 256;
+constexpr size_t kMemoSlots = 65536;
+constexpr size_t kMemoMinRow = 4096;
+constexpr size_t kMemoProbe = 256;
+constexpr size_t kMassBins = 2048;
+constexpr double kBinsPerNat = 16.0;
+constexpr size_t kNucleusMargins[] = {2, 34, 130};
 constexpr size_t kBlockSize = 16;
 constexpr size_t kMaxTrackedBlocks = 512;
 constexpr size_t kDenseProbeBlocks = 64;
@@ -188,12 +211,35 @@ struct LogitScan {
 };
 
 /**
- * @brief Maximum logit and whether any logit is NaN or +inf, in two simple loops the compiler vectorises.
+ * @brief Maximum logit and whether any logit is NaN or +inf, in one pass.
  *
- * NaN is detected by x != x (C++17 [expr.eq]); +inf shows up as a maximum of +inf. std::max ignores NaN, which
- * is harmless because a NaN row is rejected by the flag anyway. Both results are order-independent.
+ * NaN is detected by an unordered compare (C++17 [expr.eq]: x != x); +inf shows up as a maximum of +inf. A NaN
+ * that reaches the running maximum is dropped again by the next ordered element, and a NaN row is rejected by
+ * the flag anyway, so the returned maximum is only used for valid rows. Max and the NaN flag are order
+ * independent; the sign of a zero maximum cannot reach any output (the argument then differs between the two
+ * zeros only in sign, exp gives 1 and the histogram bin is 0 for both). The SSE2 build keeps four running
+ * maxima; the portable build uses two plain loops.
  */
 LogitScan scan_logits(const float* logits, size_t count) {
+#ifdef ARC_FDS_SSE2
+    __m128 running = _mm_set1_ps(kNegInf);
+    __m128 unordered = _mm_setzero_ps();
+    size_t i = 0;
+    for (; i + 4 <= count; i += 4) {
+        const __m128 v = _mm_loadu_ps(logits + i);
+        running = _mm_max_ps(running, v);
+        unordered = _mm_or_ps(unordered, _mm_cmpunord_ps(v, v));
+    }
+    float lane[4];
+    _mm_storeu_ps(lane, running);
+    float max_logit = std::max(std::max(lane[0], lane[1]), std::max(lane[2], lane[3]));
+    uint32_t has_nan = static_cast<uint32_t>(_mm_movemask_ps(unordered));
+    for (; i < count; ++i) {
+        max_logit = std::max(max_logit, logits[i]);
+        has_nan |= static_cast<uint32_t>(logits[i] != logits[i]);
+    }
+    return {max_logit, has_nan != 0 || max_logit == kPosInf};
+#else
     float max_logit = kNegInf;
     for (size_t i = 0; i < count; ++i) {
         max_logit = std::max(max_logit, logits[i]);
@@ -203,6 +249,7 @@ LogitScan scan_logits(const float* logits, size_t count) {
         has_nan |= static_cast<uint32_t>(logits[i] != logits[i]);
     }
     return {max_logit, has_nan != 0 || max_logit == kPosInf};
+#endif
 }
 
 /**
@@ -465,21 +512,263 @@ double exp_term(const RowContext& ctx, size_t i) {
 }
 
 /**
+ * @brief Writes arg[j] = fl(fl(logit / scale) - max_scaled) for count logits starting at first.
+ *
+ * The division is skipped for scale == 1.0 (x / 1 == x exactly). SSE2 divpd and subpd are correctly rounded per
+ * lane, so both builds produce the bits of the scalar expression.
+ */
+void args_block(const float* logits, size_t first, size_t count, double scale, double max_scaled, double* arg) {
+    size_t j = 0;
+#ifdef ARC_FDS_SSE2
+    const __m128d vscale = _mm_set1_pd(scale);
+    const __m128d vmax = _mm_set1_pd(max_scaled);
+    for (; j + 2 <= count; j += 2) {
+        double pair_bits;
+        std::memcpy(&pair_bits, logits + first + j, sizeof(pair_bits));
+        const __m128d x = _mm_cvtps_pd(_mm_castpd_ps(_mm_set_sd(pair_bits)));
+        _mm_storeu_pd(arg + j, _mm_sub_pd(scale == 1.0 ? x : _mm_div_pd(x, vscale), vmax));
+    }
+#endif
+    for (; j < count; ++j) {
+        arg[j] = static_cast<double>(logits[first + j]) / scale - max_scaled;
+    }
+}
+
+/**
+ * @brief Divides count doubles in place by divisor, one correctly rounded division per element.
+ */
+void divide_block(double* p, size_t count, double divisor) {
+    size_t i = 0;
+#ifdef ARC_FDS_SSE2
+    const __m128d vdivisor = _mm_set1_pd(divisor);
+    for (; i + 2 <= count; i += 2) {
+        _mm_storeu_pd(p + i, _mm_div_pd(_mm_loadu_pd(p + i), vdivisor));
+    }
+#endif
+    for (; i < count; ++i) {
+        p[i] /= divisor;
+    }
+}
+
+/**
+ * @brief Collects the ids, in ascending order, of finite logits that are at or above cut.
+ */
+void gather_candidates(const float* logits, size_t n, float cut, std::vector<uint32_t>& ids) {
+    ids.clear();
+    size_t i = 0;
+#ifdef ARC_FDS_SSE2
+    const __m128 vcut = _mm_set1_ps(cut);
+    const __m128 vninf = _mm_set1_ps(kNegInf);
+    for (; i + 4 <= n; i += 4) {
+        const __m128 x = _mm_loadu_ps(logits + i);
+        const int mask = _mm_movemask_ps(_mm_and_ps(_mm_cmpge_ps(x, vcut), _mm_cmpgt_ps(x, vninf)));
+        if (mask != 0) {
+            for (size_t j = 0; j < 4; ++j) {
+                if (((mask >> j) & 1) != 0) {
+                    ids.push_back(static_cast<uint32_t>(i + j));
+                }
+            }
+        }
+    }
+#endif
+    for (; i < n; ++i) {
+        if (logits[i] > kNegInf && logits[i] >= cut) {
+            ids.push_back(static_cast<uint32_t>(i));
+        }
+    }
+}
+
+/**
+ * @brief Stable LSD radix sort of ids into (probability desc, id asc) order.
+ *
+ * Requires ids in ascending order and finite probabilities >= +0. For such doubles the IEEE bit pattern read as
+ * an unsigned integer is monotone in the value, so ascending ~bits is descending probability, equal
+ * probabilities have equal keys and the stable passes keep the ascending-id input order. That is the unique
+ * sorted sequence of the strict total order used by std::sort, so the result is identical to it. Constant digits
+ * are skipped. Working storage lives in the scratch buffers; the result is left in ids.
+ */
+void radix_sort_by_prob(std::vector<uint32_t>& ids, const double* prob, Scratch& scratch) {
+    const size_t n = ids.size();
+    scratch.sort_keys.resize(2 * n);
+    scratch.sort_ids.resize(n);
+    uint64_t* key = scratch.sort_keys.data();
+    uint64_t* key_next = key + n;
+    uint32_t* src = ids.data();
+    uint32_t* dst = scratch.sort_ids.data();
+    size_t histogram[8][256];
+    std::memset(histogram, 0, sizeof(histogram));
+    for (size_t i = 0; i < n; ++i) {
+        uint64_t bits;
+        std::memcpy(&bits, prob + src[i], sizeof(bits));
+        bits = ~bits;
+        key[i] = bits;
+        for (size_t d = 0; d < 8; ++d) {
+            ++histogram[d][(bits >> (8 * d)) & 0xFFu];
+        }
+    }
+    for (size_t d = 0; d < 8; ++d) {
+        size_t* h = histogram[d];
+        bool constant = false;
+        for (size_t v = 0; v < 256; ++v) {
+            if (h[v] == n) {
+                constant = true;
+                break;
+            }
+        }
+        if (constant) {
+            continue;
+        }
+        size_t offset = 0;
+        for (size_t v = 0; v < 256; ++v) {
+            const size_t count = h[v];
+            h[v] = offset;
+            offset += count;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            const size_t pos = h[(key[i] >> (8 * d)) & 0xFFu]++;
+            key_next[pos] = key[i];
+            dst[pos] = src[i];
+        }
+        std::swap(key, key_next);
+        std::swap(src, dst);
+    }
+    if (src != ids.data()) {
+        std::copy(src, src + n, ids.data());
+    }
+}
+
+/**
+ * @brief Exact-value memo of exp(logit / scale - max_scaled) for logits on a coarse grid.
+ *
+ * A float whose low 13 mantissa bits are zero and whose exponent lies in [2^-16, 2^16) is a half-precision-grid
+ * value; it maps to one of 65536 slots by (sign, 5-bit relative exponent, 10 mantissa bits), a bijection, so a
+ * stored value is exactly the value the direct expression gives for that float. Every other float is evaluated
+ * directly. The memo therefore changes speed only, never a bit. The table is owned by the Scratch passed in (no
+ * global or thread-local state: a Scratch is single-thread by contract) and is cleared per row because the stored
+ * values depend on scale and max_scaled. It is enabled for a row only when a probe finds the row mostly on-grid.
+ */
+struct ExpMemo {
+    bool active = false;
+    double* values = nullptr;
+    uint16_t* bins = nullptr;
+    uint8_t* valid = nullptr;
+    double scale = 1.0;
+    double max_scaled = 0.0;
+};
+
+/**
+ * @brief Returns the memo slot of an on-grid float, or false for any other float.
+ */
+bool memo_slot(float x, size_t& slot) {
+    uint32_t bits;
+    std::memcpy(&bits, &x, sizeof(bits));
+    const uint32_t exponent = (bits >> 23) & 0xFFu;
+    if ((bits & 0x1FFFu) != 0 || exponent - 111u >= 32u) {
+        return false;
+    }
+    slot = (static_cast<size_t>(bits >> 31) << 15) | (static_cast<size_t>(exponent - 111u) << 10) |
+           ((bits >> 13) & 0x3FFu);
+    return true;
+}
+
+/**
+ * @brief Histogram bin of a scaled logit s: floor((max_scaled - s) * 16), clamped to the last bin.
+ */
+uint16_t mass_bin(double max_scaled, double s) {
+    const double d = (max_scaled - s) * kBinsPerNat;
+    return static_cast<uint16_t>(d < static_cast<double>(kMassBins - 1) ? static_cast<size_t>(d) : kMassBins - 1);
+}
+
+/**
+ * @brief exp(x / scale - max_scaled) through the memo; also reports the histogram bin when bin_out is not null.
+ */
+double memo_exp(const ExpMemo& memo, float x, uint16_t* bin_out) {
+    size_t slot;
+    if (memo_slot(x, slot)) {
+        if (memo.valid[slot] == 0) {
+            const double s = static_cast<double>(x) / memo.scale;
+            memo.values[slot] = std::exp(s - memo.max_scaled);
+            memo.bins[slot] = mass_bin(memo.max_scaled, s);
+            memo.valid[slot] = 1;
+        }
+        if (bin_out != nullptr) {
+            *bin_out = memo.bins[slot];
+        }
+        return memo.values[slot];
+    }
+    const double s = static_cast<double>(x) / memo.scale;
+    if (bin_out != nullptr) {
+        *bin_out = mass_bin(memo.max_scaled, s);
+    }
+    return std::exp(s - memo.max_scaled);
+}
+
+/**
+ * @brief Decides whether the memo pays off for this row and, if so, prepares it.
+ *
+ * Requires at least kMemoMinRow logits and at least 90 percent of kMemoProbe evenly spaced probes on the grid.
+ * Off-grid rows ran 15-20 percent slower with the memo, hence the gate; a wrong decision costs speed only.
+ */
+ExpMemo prepare_memo(const RowContext& ctx, Scratch& scratch) {
+    ExpMemo memo;
+    const size_t n = ctx.valid_vocab_size;
+    if (n < kMemoMinRow) {
+        return memo;
+    }
+    const size_t stride = n / kMemoProbe;
+    size_t on_grid = 0;
+    for (size_t k = 0; k < kMemoProbe; ++k) {
+        size_t slot;
+        on_grid += memo_slot(ctx.logits[k * stride], slot) ? 1 : 0;
+    }
+    if (on_grid * 10 < kMemoProbe * 9) {
+        return memo;
+    }
+    if (scratch.exp_valid.size() != kMemoSlots) {
+        scratch.exp_values.assign(kMemoSlots, 0.0);
+        scratch.exp_bins.assign(kMemoSlots, 0);
+        scratch.exp_valid.assign(kMemoSlots, 0);
+    } else {
+        std::memset(scratch.exp_valid.data(), 0, kMemoSlots);
+    }
+    memo.active = true;
+    memo.values = scratch.exp_values.data();
+    memo.bins = scratch.exp_bins.data();
+    memo.valid = scratch.exp_valid.data();
+    memo.scale = ctx.scale;
+    memo.max_scaled = ctx.max_scaled;
+    return memo;
+}
+
+/**
  * @brief Plain softmax over the finite logits, summed in ascending id order, written over the whole row.
  */
-void write_softmax_row(const RowContext& ctx, ProbRow& out) {
+void write_softmax_row(const RowContext& ctx, ProbRow& out, Scratch& scratch) {
     out.prob.resize(ctx.vocab_size);
     double* prob = out.prob.data();
+    const size_t n = ctx.valid_vocab_size;
     double sum = 0.0;
-    for (size_t i = 0; i < ctx.valid_vocab_size; ++i) {
-        const double e = ctx.logits[i] > kNegInf ? exp_term(ctx, i) : 0.0;
-        prob[i] = e;
-        sum += e;
+    const ExpMemo memo = prepare_memo(ctx, scratch);
+    if (memo.active) {
+        for (size_t i = 0; i < n; ++i) {
+            const double e = ctx.logits[i] > kNegInf ? memo_exp(memo, ctx.logits[i], nullptr) : 0.0;
+            prob[i] = e;
+            sum += e;
+        }
+    } else {
+        double arg[kArgChunk];
+        for (size_t first = 0; first < n; first += kArgChunk) {
+            const size_t count = std::min(kArgChunk, n - first);
+            args_block(ctx.logits, first, count, ctx.scale, ctx.max_scaled, arg);
+            for (size_t j = 0; j < count; ++j) {
+                const double e = std::exp(arg[j]);
+                prob[first + j] = e;
+                sum += e;
+            }
+        }
     }
-    for (size_t i = 0; i < ctx.valid_vocab_size; ++i) {
-        prob[i] /= sum;
-    }
-    std::fill(prob + ctx.valid_vocab_size, prob + ctx.vocab_size, 0.0);
+    divide_block(prob, n, sum);
+    std::fill(prob + n, prob + ctx.vocab_size, 0.0);
 }
 
 /**
@@ -589,23 +878,24 @@ void compute_nucleus_row_generic(const RowContext& ctx, ProbRow& out, Scratch& s
     finish_nucleus(order, keep, prob, scratch);
 }
 
-constexpr size_t kMassBins = 2048;
-constexpr double kBinsPerNat = 16.0;
-constexpr size_t kNucleusMargins[] = {2, 34, 130};
-constexpr size_t kSortAllBelow = 16384;
-
 /**
  * @brief Sorts the candidates by (probability desc, id asc) and returns the nucleus size, 0 if untrusted.
  *
- * Small candidate sets are fully sorted in one go; larger ones use the windowed partial sort of nucleus_size.
+ * The candidates are fully sorted (radix sort above kRadixSortMinCandidates, std::sort below); both give the
+ * unique order of the strict total order (probability desc, id asc).
  */
-size_t nucleus_of_candidates(std::vector<uint32_t>& order, const double* prob, double top_p, double floor) {
-    if (order.size() > kSortAllBelow) {
-        return nucleus_size(order, prob, top_p, floor);
+size_t nucleus_of_candidates(std::vector<uint32_t>& order,
+                             const double* prob,
+                             double top_p,
+                             double floor,
+                             Scratch& scratch) {
+    if (order.size() > kRadixSortMinCandidates) {
+        radix_sort_by_prob(order, prob, scratch);
+    } else {
+        std::sort(order.begin(), order.end(), [prob](uint32_t a, uint32_t b) {
+            return prob[a] > prob[b] || (prob[a] == prob[b] && a < b);
+        });
     }
-    std::sort(order.begin(), order.end(), [prob](uint32_t a, uint32_t b) {
-        return prob[a] > prob[b] || (prob[a] == prob[b] && a < b);
-    });
     double cumulative = 0.0;
     for (size_t i = 0; i < order.size(); ++i) {
         cumulative += prob[order[i]];
@@ -630,24 +920,43 @@ size_t nucleus_of_candidates(std::vector<uint32_t>& order, const double* prob, d
 void compute_nucleus_row(const RowContext& ctx, ProbRow& out, Scratch& scratch) {
     const float* logits = ctx.logits;
     const size_t n = ctx.valid_vocab_size;
-    std::array<double, kMassBins> mass;
-    mass.fill(0.0);
+    const ExpMemo memo = prepare_memo(ctx, scratch);
+    auto& mass4 = scratch.scaled;
+    mass4.assign(4 * kMassBins, 0.0);
     double sum = 0.0;
     size_t finite = 0;
-    for (size_t i = 0; i < n; ++i) {
-        if (logits[i] > kNegInf) {
-            const double s = static_cast<double>(logits[i]) / ctx.scale;
-            const double e = std::exp(s - ctx.max_scaled);
-            sum += e;
-            const double d = (ctx.max_scaled - s) * kBinsPerNat;
-            mass[d < static_cast<double>(kMassBins - 1) ? static_cast<size_t>(d) : kMassBins - 1] += e;
-            ++finite;
+    if (memo.active) {
+        for (size_t i = 0; i < n; ++i) {
+            if (logits[i] > kNegInf) {
+                uint16_t bin;
+                const double e = memo_exp(memo, logits[i], &bin);
+                sum += e;
+                mass4[(i & 3) * kMassBins + bin] += e;
+                ++finite;
+            }
+        }
+    } else {
+        double arg[kArgChunk];
+        double terms[kArgChunk];
+        for (size_t first = 0; first < n; first += kArgChunk) {
+            const size_t count = std::min(kArgChunk, n - first);
+            args_block(logits, first, count, ctx.scale, ctx.max_scaled, arg);
+            for (size_t j = 0; j < count; ++j) {
+                terms[j] = std::exp(arg[j]);
+                sum += terms[j];
+            }
+            for (size_t j = 0; j < count; ++j) {
+                const double d = -arg[j] * kBinsPerNat;
+                const size_t bin = d < static_cast<double>(kMassBins - 1) ? static_cast<size_t>(d) : kMassBins - 1;
+                mass4[((first + j) & 3) * kMassBins + bin] += terms[j];
+                finite += arg[j] > -std::numeric_limits<double>::infinity() ? 1 : 0;
+            }
         }
     }
     size_t cut_bin = kMassBins;
     double cumulative = 0.0;
     for (size_t b = 0; b < kMassBins; ++b) {
-        cumulative += mass[b];
+        cumulative += (mass4[b] + mass4[kMassBins + b]) + (mass4[2 * kMassBins + b] + mass4[3 * kMassBins + b]);
         if (cumulative / sum > ctx.top_p + 1e-9) {
             cut_bin = b;
             break;
@@ -665,19 +974,15 @@ void compute_nucleus_row(const RowContext& ctx, ProbRow& out, Scratch& scratch) 
             const double cut_scaled = ctx.max_scaled - static_cast<double>(cut_bin + margin) / kBinsPerNat - 1e-9;
             cut = std::nextafter(static_cast<float>(cut_scaled * ctx.scale), kNegInf);
         }
-        order.clear();
-        for (size_t i = 0; i < n; ++i) {
-            if (logits[i] > kNegInf && logits[i] >= cut) {
-                order.push_back(static_cast<uint32_t>(i));
-            }
-        }
+        gather_candidates(logits, n, cut, order);
         const bool complete = order.size() == finite;
         double floor = complete ? -1.0 : std::numeric_limits<double>::infinity();
         for (uint32_t id : order) {
-            prob[id] = exp_term(ctx, id) / sum;
+            const double e = memo.active ? memo_exp(memo, logits[id], nullptr) : exp_term(ctx, id);
+            prob[id] = e / sum;
             floor = complete ? floor : std::min(floor, prob[id]);
         }
-        keep = nucleus_of_candidates(order, prob, ctx.top_p, trusted_floor(complete, floor));
+        keep = nucleus_of_candidates(order, prob, ctx.top_p, trusted_floor(complete, floor), scratch);
         if (keep == 0) {
             for (uint32_t id : order) {
                 prob[id] = 0.0;
@@ -934,7 +1239,7 @@ void compute_probs(const float* logits,
             compute_nucleus_row_generic(ctx, out, scratch);
         }
     } else {
-        write_softmax_row(ctx, out);
+        write_softmax_row(ctx, out, scratch);
     }
 }
 

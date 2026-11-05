@@ -50,10 +50,19 @@ struct ProbRow {
 
 /**
  * @brief Reusable scratch memory so that steady-state calls do not allocate.
+ *
+ * One instance must not be used by two threads at once. The members after `scaled` are private working
+ * storage of compute_probs (radix-sort buffers and the exp lookup table, the latter allocated on first use
+ * and about 720 KiB); callers must not read or resize them.
  */
 struct Scratch {
     std::vector<uint32_t> order;
     std::vector<double> scaled;
+    std::vector<uint64_t> sort_keys;
+    std::vector<uint32_t> sort_ids;
+    std::vector<double> exp_values;
+    std::vector<uint16_t> exp_bins;
+    std::vector<uint8_t> exp_valid;
 };
 
 /**

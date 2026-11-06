@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -2274,5 +2275,1205 @@ TEST(StatefulSpeculativeSamplingOracleUniform, Uniform01_AllDraws_LieOnTheFiftyT
         ASSERT_GE(u, 0.0);
         ASSERT_LT(u, 1.0);
         ASSERT_EQ(scaled, std::floor(scaled));
+    }
+}
+
+namespace {
+
+constexpr size_t kGapMemoSlots = 65536;
+constexpr float kGapNegInf = -std::numeric_limits<float>::infinity();
+constexpr float kGapPosInf = std::numeric_limits<float>::infinity();
+constexpr float kGapNan = std::numeric_limits<float>::quiet_NaN();
+
+/**
+ * True when the last compute_probs call on a fresh Scratch prepared the exp memo.
+ *
+ * This reads the private working storage of Scratch on purpose: the memo never changes a result bit, so the gate that
+ * opens it can be observed only through the table it allocates. Always call it on a Scratch that was fresh before the
+ * row under test, because the table is kept for later rows once allocated.
+ */
+bool gap_memo_prepared(const Scratch& scratch) {
+    return scratch.exp_valid.size() == kGapMemoSlots;
+}
+
+float gap_float_from_bits(uint32_t bits) {
+    float value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+/**
+ * Float on the half-precision grid used by the memo: low 13 mantissa bits zero, exponent field 111 + e, e in [0, 31].
+ */
+float gap_grid_float(uint32_t sign, uint32_t e, uint32_t mantissa10) {
+    return gap_float_from_bits((sign << 31) | ((111u + e) << 23) | (mantissa10 << 13));
+}
+
+/**
+ * Random on-grid float of magnitude in [2^exp2, 2^(exp2 + 1)), exp2 in [-16, 15].
+ */
+float gap_on_grid_float(std::mt19937& gen, int exp2) {
+    const uint32_t sign = gen() & 1u;
+    const uint32_t mantissa = gen() % 1024u;
+    return gap_float_from_bits((sign << 31) | (static_cast<uint32_t>(127 + exp2) << 23) | (mantissa << 13));
+}
+
+/**
+ * Random off-grid float of magnitude in [2^exp2, 2^(exp2 + 1)): bit 0 of the mantissa is always set.
+ */
+float gap_off_grid_float(std::mt19937& gen, int exp2) {
+    const uint32_t sign = gen() & 1u;
+    const uint32_t mantissa = (gen() & 0x7FFFFFu) | 1u;
+    return gap_float_from_bits((sign << 31) | (static_cast<uint32_t>(127 + exp2) << 23) | mantissa);
+}
+
+struct GapLevel {
+    size_t count;
+    float value;
+};
+
+/**
+ * Row made of exact tie levels, ids assigned by a seeded shuffle so that every level is spread over the whole row.
+ */
+std::vector<float> gap_level_logits(std::mt19937& gen, const std::vector<GapLevel>& levels) {
+    std::vector<float> logits;
+    for (const GapLevel& level : levels) {
+        logits.insert(logits.end(), level.count, level.value);
+    }
+    std::shuffle(logits.begin(), logits.end(), gen);
+    return logits;
+}
+
+std::string gap_label(const char* what, const SamplingParams& params, size_t vocab, size_t valid) {
+    return oracle_label(what, vocab, params) + " valid=" + std::to_string(valid);
+}
+
+}  // namespace
+
+/**
+ * A single row holding each of the 65536 half-precision-grid floats once, with the temperature chosen so that all
+ * scaled logits stay in [-8, 8] and no exp term collapses to zero. The memo slot map must be a bijection on this grid:
+ * two floats sharing a slot would return the first one's exp for both and break bit equality with the model, and a slot
+ * never reached would leave a valid flag at zero.
+ */
+TEST(StatefulSpeculativeSamplingOracleMemo,
+     ComputeProbs_EveryFp16GridValueInOneRow_BitIdenticalToModelAndAllSlotsUsed) {
+    std::vector<float> logits;
+    logits.reserve(kGapMemoSlots);
+    for (uint32_t sign = 0; sign < 2; ++sign) {
+        for (uint32_t e = 0; e < 32; ++e) {
+            for (uint32_t m = 0; m < 1024; ++m) {
+                logits.push_back(gap_grid_float(sign, e, m));
+            }
+        }
+    }
+    ASSERT_EQ(logits.size(), kGapMemoSlots);
+    std::mt19937 gen(7001);
+    std::shuffle(logits.begin(), logits.end(), gen);
+    ProbRow row;
+    for (double top_p : {1.0, 0.9, 0.5}) {
+        Scratch scratch;
+        const auto params = oracle_params(4096.0, kOracleNoTopK, top_p);
+        oracle_expect_probs(logits, logits.size(), params, row, scratch, gap_label("fp16-grid", params, 65536, 65536));
+        ASSERT_TRUE(gap_memo_prepared(scratch)) << "top_p=" << top_p;
+        EXPECT_EQ(static_cast<size_t>(std::count(scratch.exp_valid.begin(), scratch.exp_valid.end(), uint8_t(1))),
+                  kGapMemoSlots)
+            << "top_p=" << top_p;
+    }
+}
+
+/**
+ * The memo values depend on scale and on the row maximum, so a Scratch reused for a row with another temperature or
+ * another peak must not return what an earlier row cached. The rows below share one Scratch and one logit set on the
+ * grid i / 16; each step changes exactly one of temperature, shift (peak) or filter path.
+ */
+TEST(StatefulSpeculativeSamplingOracleMemo, ComputeProbs_ScratchReusedAcrossScaleAndPeak_DoesNotLeakCachedValues) {
+    std::mt19937 gen(7002);
+    const size_t vocab = 5000;
+    std::vector<float> base(vocab);
+    for (float& x : base) {
+        x = static_cast<float>(static_cast<int>(gen() % 257u) - 128) / 16.0f;
+    }
+    std::vector<float> shifted = base;
+    for (float& x : shifted) {
+        x += 3.0f;
+    }
+    struct Step {
+        const std::vector<float>* logits;
+        double temperature;
+        double top_p;
+    };
+    const std::vector<Step> steps = {{&base, 1.0, 1.0},
+                                     {&base, 2.0, 1.0},
+                                     {&shifted, 2.0, 1.0},
+                                     {&shifted, 1.0, 1.0},
+                                     {&base, 1.0, 0.9},
+                                     {&base, 0.5, 0.9},
+                                     {&shifted, 0.5, 0.9},
+                                     {&shifted, 1.0, 0.9},
+                                     {&base, 1.0, 1.0}};
+    Scratch scratch;
+    ProbRow row;
+    for (size_t s = 0; s < steps.size(); ++s) {
+        const auto params = oracle_params(steps[s].temperature, kOracleNoTopK, steps[s].top_p);
+        oracle_expect_probs(*steps[s].logits,
+                            vocab,
+                            params,
+                            row,
+                            scratch,
+                            gap_label("reuse", params, vocab, vocab) + " step=" + std::to_string(s));
+        if (s == 0) {
+            ASSERT_TRUE(gap_memo_prepared(scratch));
+        }
+    }
+}
+
+/**
+ * The memo opens when at least 90 percent of 256 evenly spaced probes are on the grid: 231 of 256 opens it, 230 does
+ * not (230 * 10 < 256 * 9 <= 231 * 10). Probes sit at multiples of n / 256 = 16 of a 4096-entry row. The bulk of the
+ * row is made all-off-grid in one variant and all-on-grid in the other, so a gate that looked at every entry instead of
+ * the probes would flip in one of them. A fresh Scratch per call makes the allocated table the observable.
+ */
+TEST(StatefulSpeculativeSamplingOracleMemo,
+     ComputeProbs_OnGridProbeCountAroundNinetyPercent_OpensGateAtTwoHundredThirtyOne) {
+    const size_t n = 4096;
+    for (bool bulk_on_grid : {false, true}) {
+        for (size_t on_probes : {size_t(0), size_t(229), size_t(230), size_t(231), size_t(232), size_t(256)}) {
+            for (double top_p : {1.0, 0.9}) {
+                std::mt19937 gen(7003 + on_probes);
+                std::vector<float> logits(n);
+                for (float& x : logits) {
+                    const int exp2 = static_cast<int>(gen() % 5u) - 3;
+                    x = bulk_on_grid ? gap_on_grid_float(gen, exp2) : gap_off_grid_float(gen, exp2);
+                }
+                for (size_t k = 0; k < 256; ++k) {
+                    const int exp2 = static_cast<int>(gen() % 5u) - 3;
+                    logits[k * 16] = k < on_probes ? gap_on_grid_float(gen, exp2) : gap_off_grid_float(gen, exp2);
+                }
+                const auto params = oracle_params(1.0, kOracleNoTopK, top_p);
+                ProbRow row;
+                Scratch scratch;
+                const std::string label = gap_label("probe-gate", params, n, n) +
+                                          " on_probes=" + std::to_string(on_probes) +
+                                          " bulk_on_grid=" + std::to_string(bulk_on_grid);
+                oracle_expect_probs(logits, n, params, row, scratch, label);
+                EXPECT_EQ(gap_memo_prepared(scratch), on_probes >= 231) << label;
+            }
+        }
+    }
+}
+
+/**
+ * The gate also needs at least 4096 valid logits; the count is the valid vocabulary size, not the padded width.
+ * Every entry is on the grid, so only the row length can keep the memo closed. Padded logits are NaN and must be
+ * ignored.
+ */
+TEST(StatefulSpeculativeSamplingOracleMemo,
+     ComputeProbs_ValidRowLengthAroundFourThousandNinetySix_OpensGateAtMinimumRow) {
+    struct Shape {
+        size_t vocab;
+        size_t valid;
+    };
+    const std::vector<Shape> shapes = {{4095, 4095}, {4096, 4096}, {5000, 4095}, {5000, 4096}, {4200, 4096}};
+    for (const Shape& shape : shapes) {
+        for (double top_p : {1.0, 0.9}) {
+            std::mt19937 gen(7004 + shape.valid);
+            std::vector<float> logits(shape.vocab, kGapNan);
+            for (size_t i = 0; i < shape.valid; ++i) {
+                logits[i] = gap_on_grid_float(gen, static_cast<int>(gen() % 4u) - 2);
+            }
+            const auto params = oracle_params(1.0, kOracleNoTopK, top_p);
+            ProbRow row;
+            Scratch scratch;
+            const std::string label = gap_label("row-length-gate", params, shape.vocab, shape.valid);
+            oracle_expect_probs(logits, shape.valid, params, row, scratch, label);
+            EXPECT_EQ(gap_memo_prepared(scratch), shape.valid >= 4096) << label;
+        }
+    }
+}
+
+/**
+ * Odd and chunk-straddling row lengths put the last two logits of a block through the scalar tail of the argument and
+ * divide kernels, and temperatures one ulp above 1.0 must still divide (only exactly 1.0 may skip the division). The
+ * model computes every term with the plain scalar expression, so equality holds for both the SSE2 and the portable
+ * build of the library.
+ */
+TEST(StatefulSpeculativeSamplingOracleKernels, ComputeProbs_OddAndChunkStraddlingRowLengths_BitIdenticalToModel) {
+    std::mt19937 gen(7005);
+    ProbRow row;
+    const double just_above_one = std::nextafter(1.0, 2.0);
+    for (size_t valid : {size_t(511), size_t(513), size_t(1025), size_t(4097), size_t(4099), size_t(5001)}) {
+        for (double temperature : {1.0, just_above_one, 0.7, 3.0}) {
+            for (double top_p : {1.0, 0.9}) {
+                auto logits = oracle_spread_logits(gen, valid + 3, 6.0f);
+                for (size_t i = valid; i < logits.size(); ++i) {
+                    logits[i] = kGapNan;
+                }
+                const auto params = oracle_params(temperature, kOracleNoTopK, top_p);
+                Scratch scratch;
+                oracle_expect_probs(logits,
+                                    valid,
+                                    params,
+                                    row,
+                                    scratch,
+                                    gap_label("odd-length", params, valid + 3, valid));
+            }
+        }
+    }
+}
+
+/**
+ * All probabilities equal: every radix digit of the sort key is constant, so no pass runs and the stable input order
+ * (ascending id) must survive. With dyadic row lengths each probability is exactly a power of two and the nucleus size
+ * follows from exact arithmetic: the first prefix whose cumulative mass strictly exceeds top_p has floor(top_p * n) + 1
+ * entries. The expected values below are derived by hand, not by the model.
+ */
+TEST(StatefulSpeculativeSamplingOracleSort, ComputeProbs_AllCandidatesTied_KeepLowestIdsOfDyadicPrefix) {
+    struct Case {
+        size_t vocab;
+        float value;
+        double top_p;
+        size_t keep;
+    };
+    const std::vector<Case> cases = {{512, 0.0f, 0.5, 257},
+                                     {2048, 0.0f, 0.5, 1025},
+                                     {2048, 0.0f, 0.25, 513},
+                                     {8192, 1.0f, 0.5, 4097},
+                                     {8192, 1.0f, 0.75, 6145}};
+    for (const Case& c : cases) {
+        const std::vector<float> logits(c.vocab, c.value);
+        const auto params = oracle_params(1.0, kOracleNoTopK, c.top_p);
+        ProbRow row;
+        Scratch scratch;
+        const std::string label = gap_label("all-tied", params, c.vocab, c.vocab);
+        compute_probs(logits.data(), c.vocab, c.vocab, params, row, scratch);
+        EXPECT_EQ(oracle_support(row.prob), oracle_iota(0, c.keep)) << label;
+        for (size_t i = 0; i < c.keep; ++i) {
+            ASSERT_EQ(row.prob[i], 1.0 / static_cast<double>(c.keep)) << label << " id=" << i;
+        }
+    }
+}
+
+/**
+ * Two exact tie groups interleaved by id (even ids at 0.0, odd ids at -0.5) with more than 256 candidates: the sort
+ * key has two distinct values and the stable passes must keep ascending ids inside each group. With top_p = 0.3 the
+ * nucleus ends inside the even group, so the support is a prefix of the even ids; with top_p = 0.9 it contains every
+ * even id and a prefix of the odd ids. Both facts are checked structurally and against the model.
+ */
+TEST(StatefulSpeculativeSamplingOracleSort, ComputeProbs_TwoInterleavedTieGroups_KeepAscendingIdsWithinEachGroup) {
+    const size_t vocab = 3000;
+    std::vector<float> logits(vocab);
+    for (size_t i = 0; i < vocab; ++i) {
+        logits[i] = i % 2 == 0 ? 0.0f : -0.5f;
+    }
+    ProbRow row;
+    {
+        Scratch scratch;
+        const auto params = oracle_params(1.0, kOracleNoTopK, 0.3);
+        oracle_expect_probs(logits, vocab, params, row, scratch, gap_label("two-groups-0.3", params, vocab, vocab));
+        const auto support = oracle_support(row.prob);
+        ASSERT_GT(support.size(), size_t(256));
+        ASSERT_LT(support.size(), size_t(1500));
+        for (size_t j = 0; j < support.size(); ++j) {
+            ASSERT_EQ(support[j], 2 * j);
+        }
+    }
+    {
+        Scratch scratch;
+        const auto params = oracle_params(1.0, kOracleNoTopK, 0.9);
+        oracle_expect_probs(logits, vocab, params, row, scratch, gap_label("two-groups-0.9", params, vocab, vocab));
+        size_t odd_count = 0;
+        for (size_t i = 0; i < vocab; ++i) {
+            if (i % 2 == 0) {
+                ASSERT_GT(row.prob[i], 0.0) << "even id " << i;
+            } else if (row.prob[i] > 0.0) {
+                ASSERT_EQ(i, 2 * odd_count + 1);
+                ++odd_count;
+            }
+        }
+        ASSERT_GT(odd_count, size_t(0));
+        ASSERT_LT(odd_count, size_t(1500));
+    }
+}
+
+/**
+ * Probabilities that differ only in their low bytes (logits one float ulp apart, three exact copies of each, ids
+ * shuffled) make the high radix digits constant and skipped, while the low digits decide the order. The kept set must
+ * be a descending-logit prefix in which a partially kept tie group holds its lowest ids, and must equal the model.
+ */
+TEST(StatefulSpeculativeSamplingOracleSort,
+     ComputeProbs_LogitsOneUlpApartWithTripleTies_KeepDescendingPrefixLowestIdsFirst) {
+    std::vector<float> values(1000);
+    values[0] = 1.0f;
+    for (size_t i = 1; i < values.size(); ++i) {
+        values[i] = std::nextafter(values[i - 1], 2.0f);
+    }
+    std::vector<float> logits;
+    for (float v : values) {
+        logits.insert(logits.end(), 3, v);
+    }
+    std::mt19937 gen(7006);
+    std::shuffle(logits.begin(), logits.end(), gen);
+    for (double top_p : {0.5, 0.123}) {
+        Scratch scratch;
+        ProbRow row;
+        const auto params = oracle_params(1.0, kOracleNoTopK, top_p);
+        oracle_expect_probs(logits, logits.size(), params, row, scratch, gap_label("ulp-chain", params, 3000, 3000));
+        const auto support = oracle_support(row.prob);
+        ASSERT_GT(support.size(), size_t(256));
+        float lowest_kept = kGapPosInf;
+        for (size_t id : support) {
+            lowest_kept = std::min(lowest_kept, logits[id]);
+        }
+        size_t highest_kept_tie = 0;
+        size_t lowest_dropped_tie = logits.size();
+        for (size_t id = 0; id < logits.size(); ++id) {
+            const bool kept = row.prob[id] > 0.0;
+            ASSERT_TRUE(kept == (logits[id] > lowest_kept) || logits[id] == lowest_kept) << "id " << id;
+            if (logits[id] == lowest_kept) {
+                if (kept) {
+                    highest_kept_tie = std::max(highest_kept_tie, id);
+                } else {
+                    lowest_dropped_tie = std::min(lowest_dropped_tie, id);
+                }
+            }
+        }
+        EXPECT_LT(highest_kept_tie, lowest_dropped_tie) << "top_p=" << top_p;
+    }
+}
+
+/**
+ * Candidate counts straddling the radix threshold of 256 use two different sorts that must agree with the model.
+ * The rows are complete candidate sets (all logits within the first histogram margin), made of 3 tie levels.
+ */
+TEST(StatefulSpeculativeSamplingOracleSort, ComputeProbs_CandidateCountAroundRadixThreshold_BitIdenticalToModel) {
+    ProbRow row;
+    for (size_t vocab : {size_t(1), size_t(2), size_t(255), size_t(256), size_t(257), size_t(258), size_t(300)}) {
+        for (double top_p : {0.9, 0.5, 0.05}) {
+            std::vector<float> logits(vocab);
+            for (size_t i = 0; i < vocab; ++i) {
+                logits[i] = static_cast<float>((i * 7) % 3) * -0.0625f;
+            }
+            Scratch scratch;
+            const auto params = oracle_params(1.0, kOracleNoTopK, top_p);
+            oracle_expect_probs(logits,
+                                vocab,
+                                params,
+                                row,
+                                scratch,
+                                gap_label("radix-threshold", params, vocab, vocab));
+        }
+    }
+}
+
+/**
+ * Rows built so that the histogram nucleus search accepts at a different margin each time. With top_p = 0.3 the
+ * crossing lies in the 3000-entry level B. Margin 2 (0.125 nat) trusts it only if a lower level sits within 0.125 nat
+ * (row 0), margin 34 (2.1 nat) if one sits within 2.1 nat (row 1), margin 130 (8.1 nat) if one sits within 8.1 nat
+ * (row 2); row 3 has nothing in between and falls through to the full set. Each row runs with all levels on the fp16
+ * grid (memo open) and with the top and one lower level off the grid (memo closed), plus a halved temperature.
+ */
+TEST(StatefulSpeculativeSamplingOracleNucleus, ComputeProbs_MarginEscalationLevels_BitIdenticalToModel) {
+    struct Rows {
+        const char* name;
+        float level_c;
+        float level_d;
+    };
+    const std::vector<Rows> rows = {{"margin2", -30.0f, -1.125f},
+                                    {"margin34", -30.0f, -2.0f},
+                                    {"margin130", -30.0f, -6.0f},
+                                    {"full-set", -30.0f, -30.0f}};
+    std::mt19937 gen(7007);
+    ProbRow row;
+    for (const Rows& spec : rows) {
+        for (bool on_grid : {true, false}) {
+            const float top = on_grid ? 0.25f : 0.2f;
+            const float lower = on_grid ? spec.level_d : spec.level_d * 1.0001f;
+            const std::vector<GapLevel> levels = {{40, top}, {3000, -1.0f}, {3000, lower}, {4000, spec.level_c}};
+            const auto logits = gap_level_logits(gen, levels);
+            for (double top_p : {0.3, 0.6}) {
+                for (double temperature : {1.0, 0.5}) {
+                    Scratch scratch;
+                    const auto params = oracle_params(temperature, kOracleNoTopK, top_p);
+                    const std::string label = gap_label(spec.name, params, logits.size(), logits.size()) +
+                                              " on_grid=" + std::to_string(on_grid);
+                    oracle_expect_probs(logits, logits.size(), params, row, scratch, label);
+                    EXPECT_EQ(gap_memo_prepared(scratch), on_grid) << label;
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Same level rows through the large top_k path (more than 16384 selected ids), where the nucleus search runs on the
+ * selected set and the boundary of the selection cuts the lowest tie level at the lower ids.
+ */
+TEST(StatefulSpeculativeSamplingOracleNucleus, ComputeProbs_LargeSelectionMarginEscalationLevels_BitIdenticalToModel) {
+    const std::vector<float> lower_levels = {-1.125f, -2.0f, -6.0f, -30.0f};
+    std::mt19937 gen(7008);
+    ProbRow row;
+    for (float lower : lower_levels) {
+        const std::vector<GapLevel> levels = {{3000, 0.25f}, {6000, -1.0f}, {9000, lower}, {22000, -40.0f}};
+        const auto logits = gap_level_logits(gen, levels);
+        for (double top_p : {0.3, 0.6, 0.95}) {
+            Scratch scratch;
+            const auto params = oracle_params(1.0, 17000, top_p);
+            oracle_expect_probs(
+                logits,
+                logits.size(),
+                params,
+                row,
+                scratch,
+                gap_label("large-levels", params, logits.size(), logits.size()) + " lower=" + std::to_string(lower));
+        }
+    }
+}
+
+/**
+ * Selecting k ids near the row width writes one sentinel slot past the k-th id inside the radix selector. A fresh
+ * Scratch gives a buffer of exactly the requested size, so under AddressSanitizer or a checked standard library an
+ * undersized buffer is caught here. The selected set must also be the exact top_k set with ties resolved by lower id,
+ * including when -inf entries make the finite count smaller than the width.
+ */
+TEST(StatefulSpeculativeSamplingOracleSelect, ComputeProbs_TopKNearRowWidth_SelectsExactSetInsideFreshBuffer) {
+    const size_t vocab = 4000;
+    std::mt19937 gen(7009);
+    ProbRow row;
+    for (size_t finite : {vocab, vocab - 37}) {
+        auto logits = oracle_grid_logits(gen, vocab, 6);
+        for (size_t i = finite; i < vocab; ++i) {
+            logits[gen() % vocab] = kGapNegInf;
+        }
+        size_t actual_finite = 0;
+        for (float x : logits) {
+            actual_finite += x > kGapNegInf ? 1 : 0;
+        }
+        for (size_t k : {size_t(249), size_t(250), size_t(251), actual_finite - 2, actual_finite - 1}) {
+            for (double top_p : {1.0, 0.9}) {
+                Scratch scratch;
+                const auto params = oracle_params(1.0, k, top_p);
+                oracle_expect_probs(
+                    logits,
+                    vocab,
+                    params,
+                    row,
+                    scratch,
+                    gap_label("near-width", params, vocab, vocab) + " finite=" + std::to_string(actual_finite));
+            }
+        }
+    }
+}
+
+/**
+ * +0.0 and -0.0 are the same key: the top_k boundary falls inside a group of 2000 zeros of both signs, so exactly the
+ * 1500 lowest ids among them must survive, each with probability 1/1500 (every kept term is exp(0) = 1).
+ */
+TEST(StatefulSpeculativeSamplingOracleSelect, ComputeProbs_SignedZeroTiesAtTopKBoundary_KeepLowestIdsOfBothSigns) {
+    const size_t vocab = 4000;
+    std::vector<float> logits(vocab);
+    std::mt19937 gen(7010);
+    std::vector<size_t> zero_ids;
+    for (size_t i = 0; i < vocab; ++i) {
+        if (gen() % 2 == 0) {
+            logits[i] = gen() % 2 == 0 ? 0.0f : -0.0f;
+            zero_ids.push_back(i);
+        } else {
+            logits[i] = -1.0f - static_cast<float>(gen() % 1000u) / 64.0f;
+        }
+    }
+    ASSERT_GT(zero_ids.size(), size_t(1500));
+    ProbRow row;
+    Scratch scratch;
+    const auto params = oracle_params(1.0, 1500, 1.0);
+    compute_probs(logits.data(), vocab, vocab, params, row, scratch);
+    const std::vector<size_t> expected(zero_ids.begin(), zero_ids.begin() + 1500);
+    EXPECT_EQ(oracle_support(row.prob), expected);
+    for (size_t id : expected) {
+        ASSERT_EQ(row.prob[id], 1.0 / 1500.0) << "id " << id;
+    }
+}
+
+/**
+ * When the row maximum is a zero, the SSE2 maximum may return either sign; the sign cannot reach any output. Rows whose
+ * maximum is only -0.0, only +0.0, or both are run on every filter path and compared bit for bit with the model.
+ */
+TEST(StatefulSpeculativeSamplingOracleSelect, ComputeProbs_SignedZeroLogitAsMaximum_BitIdenticalToModelOnEveryPath) {
+    const size_t vocab = 4200;
+    std::mt19937 gen(7011);
+    ProbRow row;
+    for (int variant = 0; variant < 3; ++variant) {
+        std::vector<float> logits(vocab);
+        for (size_t i = 0; i < vocab; ++i) {
+            logits[i] = -static_cast<float>(1 + gen() % 400u) / 64.0f;
+        }
+        for (size_t i = 0; i < vocab; i += 97) {
+            logits[i] = variant == 0 ? -0.0f : (variant == 1 ? 0.0f : ((i / 97) % 2 == 0 ? 0.0f : -0.0f));
+        }
+        const std::vector<SamplingParams> configs = {oracle_params(1.0, kOracleNoTopK, 1.0),
+                                                     oracle_params(1.0, kOracleNoTopK, 0.5),
+                                                     oracle_params(0.5, 2100, 1.0),
+                                                     oracle_params(1.0, 2100, 0.5),
+                                                     oracle_params(1.0, 3, 1.0)};
+        for (const SamplingParams& params : configs) {
+            Scratch scratch;
+            oracle_expect_probs(
+                logits,
+                vocab,
+                params,
+                row,
+                scratch,
+                gap_label("signed-zero-max", params, vocab, vocab) + " variant=" + std::to_string(variant));
+        }
+    }
+}
+
+/**
+ * A NaN or +inf at any lane of a four-wide block, in the scalar tail, or in the last block must be rejected; the same
+ * value just past the valid size must be ignored. Lengths cover n mod 4 = 0..3 and a long odd row.
+ */
+TEST(StatefulSpeculativeSamplingOracleScan, ComputeProbs_InvalidLogitAtEveryLaneAndTail_ThrowsOnlyInsideValidRange) {
+    for (size_t valid : {size_t(13), size_t(14), size_t(15), size_t(16), size_t(4099)}) {
+        std::vector<size_t> positions = {0, 1, 2, 3, 4, 5};
+        for (size_t back = 1; back <= 5; ++back) {
+            positions.push_back(valid - back);
+        }
+        for (float bad : {kGapNan, kGapPosInf}) {
+            for (double top_p : {1.0, 0.9}) {
+                const auto params = oracle_params(1.0, kOracleNoTopK, top_p);
+                for (size_t position : positions) {
+                    std::vector<float> logits(valid + 5, 0.5f);
+                    logits[position] = bad;
+                    ProbRow row;
+                    Scratch scratch;
+                    EXPECT_THROW(compute_probs(logits.data(), logits.size(), valid, params, row, scratch),
+                                 ov::Exception)
+                        << "valid=" << valid << " position=" << position << " top_p=" << top_p;
+                    ASSERT_EQ(row.prob.size(), valid + 5);
+                }
+                std::vector<float> padded(valid + 5, 0.5f);
+                padded[valid] = bad;
+                padded[valid + 4] = bad;
+                ProbRow row;
+                Scratch scratch;
+                oracle_expect_probs(padded,
+                                    valid,
+                                    params,
+                                    row,
+                                    scratch,
+                                    gap_label("padded-invalid", params, valid + 5, valid));
+            }
+        }
+    }
+}
+
+/**
+ * Exactly one finite logit among -inf entries, placed at every lane position and in the scalar tail: the row must be
+ * one-hot with probability exactly 1 there, whatever the filter path.
+ */
+TEST(StatefulSpeculativeSamplingOracleScan, ComputeProbs_SingleFiniteLogitAtEveryLaneAndTail_IsOneHot) {
+    for (size_t vocab : {size_t(13), size_t(14), size_t(15), size_t(16), size_t(4099)}) {
+        std::vector<size_t> positions = {0, 1, 2, 3, 4, 5};
+        for (size_t back = 1; back <= 5; ++back) {
+            positions.push_back(vocab - back);
+        }
+        for (double top_p : {1.0, 0.9}) {
+            const auto params = oracle_params(1.0, kOracleNoTopK, top_p);
+            for (size_t position : positions) {
+                std::vector<float> logits(vocab, kGapNegInf);
+                logits[position] = 2.5f;
+                ProbRow row;
+                Scratch scratch;
+                compute_probs(logits.data(), vocab, vocab, params, row, scratch);
+                ASSERT_EQ(row.prob.size(), vocab);
+                for (size_t i = 0; i < vocab; ++i) {
+                    ASSERT_EQ(row.prob[i], i == position ? 1.0 : 0.0)
+                        << "vocab=" << vocab << " position=" << position << " id=" << i;
+                }
+            }
+        }
+    }
+}
+
+/**
+ * -inf entries scattered through large rows, including the scalar tail and every lane of the four-wide candidate
+ * gather, with both memo-friendly (on-grid) and spread logits.
+ */
+TEST(StatefulSpeculativeSamplingOracleScan, ComputeProbs_ScatteredNegativeInfinityInLargeRows_BitIdenticalToModel) {
+    std::mt19937 gen(7012);
+    ProbRow row;
+    for (size_t vocab : {size_t(4103), size_t(6001), size_t(6002)}) {
+        for (bool on_grid : {true, false}) {
+            std::vector<float> logits(vocab);
+            for (size_t i = 0; i < vocab; ++i) {
+                const int exp2 = static_cast<int>(gen() % 4u) - 1;
+                logits[i] = on_grid ? gap_on_grid_float(gen, exp2) : gap_off_grid_float(gen, exp2);
+                if (gen() % 10 < 3) {
+                    logits[i] = kGapNegInf;
+                }
+            }
+            logits[vocab - 1] = kGapNegInf;
+            logits[vocab - 2] = 1.0f;
+            for (double top_p : {0.9, 0.3, 1.0}) {
+                Scratch scratch;
+                const auto params = oracle_params(1.0, kOracleNoTopK, top_p);
+                oracle_expect_probs(
+                    logits,
+                    vocab,
+                    params,
+                    row,
+                    scratch,
+                    gap_label("scattered-neg-inf", params, vocab, vocab) + " on_grid=" + std::to_string(on_grid));
+            }
+        }
+    }
+}
+
+/**
+ * Temperatures outside the exact raw-key range use the generic nucleus search. At 2^-896 every non-maximal term
+ * underflows to exactly 0, so the first 1024 candidates contain zero-probability entries and the crossing may be
+ * trusted only after widening to the full set; at 2^874 all terms are exactly 1 and ties decide. The support is derived
+ * by hand: the lowest 3 of 5 maximal ids, resp. the shortest id prefix whose plain running sum of 1/3000 exceeds 0.5.
+ */
+TEST(StatefulSpeculativeSamplingOracleNucleus,
+     ComputeProbs_GenericNucleusWithZeroProbabilityCandidates_KeepLowestTiedIds) {
+    const size_t vocab = 3000;
+    std::vector<float> logits(vocab);
+    std::mt19937 gen(7013);
+    for (float& x : logits) {
+        x = static_cast<float>(gen() % 400u) / 1024.0f;
+    }
+    const std::vector<size_t> maxima = {17, 400, 401, 1999, 2998};
+    for (size_t id : maxima) {
+        logits[id] = 1.0f;
+    }
+    ProbRow row;
+    {
+        Scratch scratch;
+        const auto params = oracle_params(0x1p-896, kOracleNoTopK, 0.5);
+        oracle_expect_probs(logits, vocab, params, row, scratch, gap_label("generic-zero-prob", params, vocab, vocab));
+        EXPECT_EQ(oracle_support(row.prob), (std::vector<size_t>{17, 400, 401}));
+    }
+    {
+        Scratch scratch;
+        const auto params = oracle_params(0x1p874, kOracleNoTopK, 0.5);
+        oracle_expect_probs(logits, vocab, params, row, scratch, gap_label("generic-uniform", params, vocab, vocab));
+        double cumulative = 0.0;
+        size_t keep = 0;
+        for (size_t i = 0; i < vocab && keep == 0; ++i) {
+            cumulative += 1.0 / static_cast<double>(vocab);
+            keep = cumulative > 0.5 ? i + 1 : 0;
+        }
+        ASSERT_GT(keep, size_t(0));
+        EXPECT_EQ(oracle_support(row.prob), oracle_iota(0, keep));
+    }
+}
+
+namespace {
+
+constexpr size_t kGapVocab = 16;
+
+std::vector<float> gap_one_hot_logits(size_t token) {
+    std::vector<float> logits(kGapVocab, kGapNegInf);
+    logits[token] = 0.0f;
+    return logits;
+}
+
+ProbRow gap_one_hot_row(size_t token) {
+    std::vector<double> prob(kGapVocab, 0.0);
+    prob[token] = 1.0;
+    return make_row(prob);
+}
+
+/**
+ * Scripted block of three candidates {3, 5, 7} with one-hot draft rows. Target row i is one-hot on candidate i, so the
+ * acceptance ratio is exactly 1; the row at reject_at (0..2) is one-hot on token 9 instead, which makes that
+ * candidate's ratio exactly 0 and the residual one-hot on 9. Row 3 is one-hot on 2 (the bonus token). Row nan_row
+ * (0..3, or kNoRow) is replaced by NaN logits.
+ */
+struct GapBlock {
+    static constexpr size_t kNoRow = 99;
+    static constexpr size_t kLeading = 2;
+    std::vector<int64_t> candidates = {3, 5, 7};
+    std::vector<ProbRow> draft_rows = {gap_one_hot_row(3), gap_one_hot_row(5), gap_one_hot_row(7)};
+    std::vector<float> main_logits;
+    std::vector<ProbRow> target_rows;
+    bool threw = false;
+    VerifyResult result;
+    std::mt19937 rng;
+
+    GapBlock(size_t reject_at, size_t nan_row, bool with_leading_nan_rows, uint32_t seed)
+        : target_rows(4, make_row(std::vector<double>(7, 42.0))),
+          rng(seed) {
+        if (with_leading_nan_rows) {
+            main_logits.insert(main_logits.end(), kLeading * kGapVocab, kGapNan);
+        }
+        for (size_t i = 0; i < 4; ++i) {
+            std::vector<float> row_logits =
+                i == 3 ? gap_one_hot_logits(2)
+                       : gap_one_hot_logits(i == reject_at ? 9 : static_cast<size_t>(candidates[i]));
+            if (i == nan_row) {
+                row_logits.assign(kGapVocab, kGapNan);
+            }
+            main_logits.insert(main_logits.end(), row_logits.begin(), row_logits.end());
+        }
+    }
+
+    void run(bool with_leading_nan_rows) {
+        Scratch scratch;
+        const size_t seq_len = 4 + (with_leading_nan_rows ? kLeading : 0);
+        try {
+            result = verify_block(main_logits.data(),
+                                  seq_len,
+                                  kGapVocab,
+                                  candidates,
+                                  draft_rows,
+                                  target_rows,
+                                  SamplingParams{},
+                                  scratch,
+                                  rng);
+        } catch (const ov::Exception&) {
+            threw = true;
+        }
+    }
+};
+
+constexpr size_t kGapCandidateCount = 3;
+
+}  // namespace
+
+/**
+ * Row i is computed only when verification reaches position i. For every rejection position and every position of an
+ * invalid (NaN) row the call must throw exactly when the invalid row is reached: rows 0..reject_at, or rows 0..K when
+ * all candidates are accepted. An invalid row behind the rejection must not throw.
+ */
+TEST(StatefulSpeculativeSamplingOracleVerifyBlock, VerifyBlock_InvalidRowOnlyThrowsWhenVerificationReachesIt) {
+    for (size_t reject_at : {size_t(0), size_t(1), size_t(2), GapBlock::kNoRow}) {
+        const size_t reach = reject_at < kGapCandidateCount ? reject_at : kGapCandidateCount;
+        for (size_t nan_row : {size_t(0), size_t(1), size_t(2), size_t(3)}) {
+            GapBlock block(reject_at, nan_row, false, 5u);
+            block.run(false);
+            EXPECT_EQ(block.threw, nan_row <= reach) << "reject_at=" << reject_at << " nan_row=" << nan_row;
+            if (!block.threw) {
+                EXPECT_EQ(block.result.num_accepted, reach);
+                EXPECT_EQ(block.result.all_accepted, reach == kGapCandidateCount);
+                EXPECT_EQ(block.result.final_token, reach == kGapCandidateCount ? 2 : 9);
+            }
+        }
+    }
+}
+
+/**
+ * Rows behind the first rejection are not recomputed: their previous contents stay bit for bit, while rows
+ * 0..reject_at hold the one-hot rows of the scripted logits.
+ */
+TEST(StatefulSpeculativeSamplingOracleVerifyBlock, VerifyBlock_RowsBehindFirstRejection_KeepPreviousContents) {
+    const ProbRow sentinel = make_row(std::vector<double>(7, 42.0));
+    for (size_t reject_at : {size_t(0), size_t(1), size_t(2)}) {
+        GapBlock block(reject_at, GapBlock::kNoRow, false, 6u);
+        block.run(false);
+        ASSERT_FALSE(block.threw);
+        EXPECT_EQ(block.result.num_accepted, reject_at);
+        for (size_t i = 0; i <= kGapCandidateCount; ++i) {
+            if (i < reject_at) {
+                EXPECT_EQ(block.target_rows[i].prob, gap_one_hot_row(static_cast<size_t>(block.candidates[i])).prob)
+                    << "reject_at=" << reject_at << " row=" << i;
+            } else if (i == reject_at) {
+                EXPECT_EQ(block.target_rows[i].prob, gap_one_hot_row(9).prob) << "reject_at=" << reject_at;
+            } else {
+                EXPECT_EQ(block.target_rows[i].prob, sentinel.prob) << "reject_at=" << reject_at << " row=" << i;
+            }
+        }
+    }
+}
+
+/**
+ * The K + 1 uniforms are drawn up front: the generator advances by exactly 2 * (K + 1) raw outputs whether the block is
+ * rejected early, fully accepted, or throws on an invalid row.
+ */
+TEST(StatefulSpeculativeSamplingOracleVerifyBlock, VerifyBlock_EveryOutcome_ConsumesAllUniformsOfTheBlock) {
+    for (size_t reject_at : {size_t(0), size_t(1), size_t(2), GapBlock::kNoRow}) {
+        for (size_t nan_row : {size_t(0), size_t(2), size_t(3), GapBlock::kNoRow}) {
+            GapBlock block(reject_at, nan_row, false, 11u);
+            block.run(false);
+            std::mt19937 expected(11u);
+            expected.discard(2 * (kGapCandidateCount + 1));
+            EXPECT_EQ(block.rng(), expected())
+                << "reject_at=" << reject_at << " nan_row=" << nan_row << " threw=" << block.threw;
+        }
+    }
+}
+
+/**
+ * Only the last K + 1 logits rows are read: with leading rows full of NaN a fully accepted block still succeeds, the
+ * bonus row K is computed from the final logits row, and the bonus token comes from it.
+ */
+TEST(StatefulSpeculativeSamplingOracleVerifyBlock, VerifyBlock_LeadingRowsOfNan_AreNeverRead) {
+    for (size_t reject_at : {size_t(1), GapBlock::kNoRow}) {
+        GapBlock block(reject_at, GapBlock::kNoRow, true, 13u);
+        block.run(true);
+        ASSERT_FALSE(block.threw) << "reject_at=" << reject_at;
+        const bool all_accepted = reject_at == GapBlock::kNoRow;
+        EXPECT_EQ(block.result.all_accepted, all_accepted);
+        EXPECT_EQ(block.result.num_accepted, all_accepted ? kGapCandidateCount : size_t(1));
+        EXPECT_EQ(block.result.final_token, all_accepted ? 2 : 9);
+        if (all_accepted) {
+            EXPECT_EQ(block.target_rows[kGapCandidateCount].prob, gap_one_hot_row(2).prob);
+        }
+    }
+}
+
+/**
+ * Without candidates only the single bonus row is needed: row 0 is computed, the draw comes from it, and the
+ * remaining rows keep their contents.
+ */
+TEST(StatefulSpeculativeSamplingOracleVerifyBlock, VerifyBlock_NoCandidates_ComputesOnlyRowZero) {
+    const std::vector<float> logits = gap_one_hot_logits(4);
+    std::vector<ProbRow> target_rows(3, make_row(std::vector<double>(7, 42.0)));
+    const std::vector<ProbRow> draft_rows;
+    std::mt19937 rng(17u);
+    Scratch scratch;
+    const auto result =
+        verify_block(logits.data(), 1, kGapVocab, {}, draft_rows, target_rows, SamplingParams{}, scratch, rng);
+    EXPECT_TRUE(result.all_accepted);
+    EXPECT_EQ(result.num_accepted, size_t(0));
+    EXPECT_EQ(result.final_token, 4);
+    EXPECT_EQ(target_rows[0].prob, gap_one_hot_row(4).prob);
+    EXPECT_EQ(target_rows[1].prob, std::vector<double>(7, 42.0));
+    EXPECT_EQ(target_rows[2].prob, std::vector<double>(7, 42.0));
+    std::mt19937 expected(17u);
+    expected.discard(2);
+    EXPECT_EQ(rng(), expected());
+}
+
+/**
+ * Random blocks (small vocabulary, several filter chains, a noisy draft so that acceptance varies) must give exactly
+ * the outcome of the eager computation: all K + 1 target rows built first, then verify_candidates from the same
+ * generator state, and the independent plain-loop model of the accept/resample rule. The generators must end in the
+ * same state and the rows verify_block used must equal the eager ones.
+ */
+TEST(StatefulSpeculativeSamplingOracleVerifyBlock, VerifyBlock_RandomBlocks_MatchEagerRowsOracleAndGeneratorState) {
+    const size_t vocab = 48;
+    const size_t k = 3;
+    const size_t leading = 2;
+    const std::vector<SamplingParams> chains = {oracle_params(1.0, kOracleNoTopK, 1.0),
+                                                oracle_params(0.8, 8, 1.0),
+                                                oracle_params(1.0, kOracleNoTopK, 0.9),
+                                                oracle_params(1.3, 2, 0.7)};
+    std::mt19937 gen(7014);
+    Scratch scratch;
+    std::vector<ProbRow> draft_rows(k);
+    std::vector<ProbRow> target_rows(k + 1);
+    std::vector<ProbRow> eager_rows(k + 1);
+    std::vector<size_t> histogram(k + 1, 0);
+    for (size_t trial = 0; trial < 300; ++trial) {
+        const SamplingParams& params = chains[trial % chains.size()];
+        std::vector<float> main_logits;
+        for (size_t r = 0; r < k + 1 + leading; ++r) {
+            const auto row_logits = oracle_spread_logits(gen, vocab, 3.0f);
+            main_logits.insert(main_logits.end(), row_logits.begin(), row_logits.end());
+        }
+        std::mt19937 rng(1000u + static_cast<uint32_t>(trial));
+        const auto step = [&](int64_t, size_t index, ProbRow& out) {
+            const auto noise = oracle_spread_logits(gen, vocab, 1.5f);
+            std::vector<float> draft_logits(vocab);
+            for (size_t j = 0; j < vocab; ++j) {
+                draft_logits[j] = main_logits[(leading + index) * vocab + j] + noise[j];
+            }
+            compute_probs(draft_logits.data(), vocab, vocab, params, out, scratch);
+        };
+        const auto candidates = draft_candidates(k, 0, step, draft_rows, rng);
+        std::mt19937 eager_rng = rng;
+        std::mt19937 model_rng = rng;
+
+        const auto actual = verify_block(main_logits.data(),
+                                         k + 1 + leading,
+                                         vocab,
+                                         candidates,
+                                         draft_rows,
+                                         target_rows,
+                                         params,
+                                         scratch,
+                                         rng);
+
+        std::vector<std::vector<double>> draft_values;
+        std::vector<std::vector<double>> target_values;
+        for (size_t i = 0; i <= k; ++i) {
+            compute_probs(main_logits.data() + (leading + i) * vocab, vocab, vocab, params, eager_rows[i], scratch);
+            target_values.push_back(eager_rows[i].prob);
+            if (i < k) {
+                draft_values.push_back(draft_rows[i].prob);
+            }
+        }
+        const auto expected = verify_candidates(candidates, draft_rows, eager_rows, eager_rng);
+        std::vector<double> accept_u(k);
+        for (double& u : accept_u) {
+            u = uniform01(model_rng);
+        }
+        const double final_u = uniform01(model_rng);
+        const auto model = oracle_verify(candidates, draft_values, target_values, accept_u, final_u);
+
+        ASSERT_EQ(actual.num_accepted, expected.num_accepted) << "trial " << trial;
+        ASSERT_EQ(actual.final_token, expected.final_token) << "trial " << trial;
+        ASSERT_EQ(actual.all_accepted, expected.all_accepted) << "trial " << trial;
+        ASSERT_EQ(actual.num_accepted, model.num_accepted) << "trial " << trial;
+        ASSERT_EQ(actual.final_token, model.final_token) << "trial " << trial;
+        ASSERT_EQ(rng(), eager_rng()) << "trial " << trial;
+        for (size_t i = 0; i <= actual.num_accepted; ++i) {
+            ASSERT_EQ(target_rows[i].prob, eager_rows[i].prob) << "trial " << trial << " row " << i;
+        }
+        histogram[actual.num_accepted] += 1;
+    }
+    size_t outcomes = 0;
+    for (size_t count : histogram) {
+        outcomes += count > 0 ? 1 : 0;
+    }
+    EXPECT_GE(outcomes, size_t(3));
+}
+
+namespace {
+
+/**
+ * Logits on the half-precision grid used by the exp memo: sign, 5-bit exponent window [2^-16, 2^16) and 10 mantissa
+ * bits, built from integer arithmetic only. Every offgrid_period-th entry (0 disables) is replaced by a float whose
+ * low 13 mantissa bits are non-zero, with bit 12 alone set for every other such entry.
+ */
+std::vector<float> memo_mixture_logits(std::mt19937& gen, size_t count, uint32_t offgrid_period) {
+    std::vector<float> logits(count);
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t sign = gen() & 1u;
+        const uint32_t exponent = 111u + gen() % 32u;
+        const uint32_t mantissa = gen() & 0x3FFu;
+        uint32_t bits = (sign << 31) | (exponent << 23) | (mantissa << 13);
+        if (offgrid_period != 0 && i % offgrid_period == 1) {
+            bits |= ((i / offgrid_period) & 1u) != 0 ? 0x1000u : (gen() & 0x1FFFu) | 1u;
+        }
+        std::memcpy(&logits[i], &bits, sizeof(bits));
+    }
+    return logits;
+}
+
+}  // namespace
+
+TEST(StatefulSpeculativeSamplingMutationGaps, ComputeProbs_MemoMixtureSharedScratch_BitIdenticalToModel) {
+    std::mt19937 gen(7001);
+    ProbRow row;
+    Scratch scratch;
+    for (uint32_t period : {0u, 40u, 7u}) {
+        for (double temperature : {4096.0, 64.0, 1.0}) {
+            for (int shape = 0; shape < 3; ++shape) {
+                const auto logits = memo_mixture_logits(gen, 5000, period);
+                const size_t top_k = shape == 2 ? 50 : kOracleNoTopK;
+                const double top_p = shape == 0 ? 1.0 : 0.9;
+                const auto params = oracle_params(temperature, top_k, top_p);
+                oracle_expect_probs(logits,
+                                    logits.size(),
+                                    params,
+                                    row,
+                                    scratch,
+                                    oracle_label("memo-mixture", 5000, params));
+            }
+        }
+    }
+}
+
+TEST(StatefulSpeculativeSamplingMutationGaps, ComputeProbs_MemoSlotCollisionPairs_BitIdenticalToModel) {
+    ProbRow row;
+    Scratch scratch;
+    std::vector<float> logits(4200, 0.0f);
+    const float pairs[] =
+        {2.0f, -0x1p-15f, 0x1p15f, -0x1p15f, 0x1p-16f, -0x1p-16f, 1.0f, -1.0f, 0x1.ffcp15f, 0x1.002p-16f};
+    for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); ++i) {
+        logits[100 + 37 * i] = pairs[i];
+    }
+    for (double temperature : {1e5, 16384.0, 3.0}) {
+        for (double top_p : {1.0, 0.99}) {
+            const auto params = oracle_params(temperature, kOracleNoTopK, top_p);
+            oracle_expect_probs(logits,
+                                logits.size(),
+                                params,
+                                row,
+                                scratch,
+                                oracle_label("memo-collision", 4200, params));
+        }
+    }
+}
+
+TEST(StatefulSpeculativeSamplingMutationGaps, ComputeProbs_SimdTailOffsets_BitIdenticalToModel) {
+    std::mt19937 gen(7002);
+    ProbRow row;
+    Scratch scratch;
+    for (size_t count : {size_t(33),
+                         size_t(34),
+                         size_t(35),
+                         size_t(36),
+                         size_t(37),
+                         size_t(38),
+                         size_t(39),
+                         size_t(40),
+                         size_t(4099),
+                         size_t(4101)}) {
+        for (size_t at = 0; at < 8; ++at) {
+            auto logits = oracle_spread_logits(gen, count, 6.0f);
+            const size_t pos = count - 1 - at;
+            logits[pos] = 7.5f;
+            const auto params = oracle_params(1.0, kOracleNoTopK, 0.9);
+            oracle_expect_probs(logits, count, params, row, scratch, oracle_label("tail-max", count, params));
+            logits[pos] = -std::numeric_limits<float>::infinity();
+            oracle_expect_probs(logits, count, params, row, scratch, oracle_label("tail-ninf", count, params));
+        }
+    }
+}
+
+TEST(StatefulSpeculativeSamplingMutationGaps, ComputeProbs_NanOrInfAtEveryTailOffset_Throws) {
+    std::mt19937 gen(7003);
+    ProbRow row;
+    Scratch scratch;
+    const auto params = oracle_params(1.0, kOracleNoTopK, 1.0);
+    for (size_t count : {size_t(33), size_t(35), size_t(37), size_t(4099)}) {
+        for (size_t at = 0; at < 6; ++at) {
+            for (float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+                auto logits = oracle_spread_logits(gen, count, 3.0f);
+                logits[count - 1 - at] = bad;
+                EXPECT_ANY_THROW(compute_probs(logits.data(), count, count, params, row, scratch))
+                    << "count " << count << " offset " << at;
+            }
+        }
+    }
+}
+
+namespace {
+
+SamplingParams r5_params(double t, size_t k, double p) {
+    SamplingParams params;
+    params.temperature = t;
+    params.top_k = k;
+    params.top_p = p;
+    return params;
+}
+
+/**
+ * Rows made of tied maxima, a ladder of near-ties and -inf elsewhere, at a given vocabulary size.
+ */
+std::vector<float> r5_tie_gap_row(size_t vocab, size_t ties, size_t ladder, float gap) {
+    const float ninf = -std::numeric_limits<float>::infinity();
+    std::vector<float> logits(vocab, ninf);
+    for (size_t i = 0; i < ties && i < vocab; ++i) {
+        logits[(i * 7 + 1) % vocab] = 3.0f;
+    }
+    for (size_t i = 0; i < ladder; ++i) {
+        logits[(i * 13 + 2) % vocab] = 3.0f - gap * static_cast<float>(i + 1);
+    }
+    return logits;
+}
+
+}  // namespace
+
+TEST(StatefulSpeculativeSamplingR5, ComputeProbs_TieGapInfRowsAtEveryTailOffset_MatchOracle) {
+    const size_t vocabs[] = {5, 6, 7, 8, 9, 31, 32, 33, 34, 257, 258, 259, 260, 1023, 1024, 1025, 1026};
+    const double temps[] = {1.0, 2.0, 0.5};
+    const double tops[] = {1.0, 0.95, 0.5};
+    Scratch scratch;
+    ProbRow row;
+    for (size_t vocab : vocabs) {
+        for (size_t ties : {size_t(1), size_t(2), size_t(4)}) {
+            for (size_t ladder : {size_t(0), size_t(3), size_t(40)}) {
+                for (float gap : {0.0f, 1e-6f, 0.25f}) {
+                    const auto logits = r5_tie_gap_row(vocab, ties, ladder, gap);
+                    for (double t : temps) {
+                        for (double p : tops) {
+                            for (size_t k : {std::numeric_limits<size_t>::max(), size_t(3), size_t(300)}) {
+                                oracle_expect_probs(logits,
+                                                    vocab,
+                                                    r5_params(t, k, p),
+                                                    row,
+                                                    scratch,
+                                                    "V=" + std::to_string(vocab) + " ties=" + std::to_string(ties) +
+                                                        " ladder=" + std::to_string(ladder));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(StatefulSpeculativeSamplingR5, ComputeProbs_RadixLowByteNearTies_MatchOracle) {
+    std::mt19937 gen(5150);
+    Scratch scratch;
+    ProbRow row;
+    for (size_t vocab : {size_t(300), size_t(700), size_t(2000)}) {
+        for (int round = 0; round < 6; ++round) {
+            std::vector<float> logits(vocab);
+            for (size_t i = 0; i < vocab; ++i) {
+                float base = 1.0f + static_cast<float>(gen() % 8) * 0.5f;
+                uint32_t bits;
+                std::memcpy(&bits, &base, sizeof(bits));
+                bits += gen() % 5u;
+                std::memcpy(&logits[i], &bits, sizeof(bits));
+            }
+            for (double p : {1.0, 0.99, 0.9, 0.6, 0.3}) {
+                for (size_t k :
+                     {std::numeric_limits<size_t>::max(), size_t(10), size_t(vocab / 2), size_t(vocab - 1)}) {
+                    oracle_expect_probs(logits, vocab, r5_params(1.0, k, p), row, scratch, "radix near ties");
+                }
+            }
+        }
+    }
+}
+
+TEST(StatefulSpeculativeSamplingR5, ComputeProbs_LargePeakedRows_MatchOracleAndReportCandidateCounts) {
+    std::mt19937 gen(77);
+    Scratch scratch;
+    ProbRow row;
+    for (size_t vocab : {size_t(4095), size_t(4096), size_t(5000), size_t(20000)}) {
+        for (double t : {1.0, 0.5, 2.0}) {
+            for (double p : {0.9, 0.5, 0.99}) {
+                std::vector<float> logits(vocab);
+                for (size_t i = 0; i < vocab; ++i) {
+                    logits[i] = -static_cast<float>(gen() % 4000u) / 64.0f;
+                }
+                for (int i = 0; i < 8; ++i) {
+                    logits[gen() % vocab] = static_cast<float>(i) * 0.03125f;
+                }
+                oracle_expect_probs(logits,
+                                    vocab,
+                                    r5_params(t, std::numeric_limits<size_t>::max(), p),
+                                    row,
+                                    scratch,
+                                    "peaked V=" + std::to_string(vocab));
+                std::cout << "R5PROBE peaked V=" << vocab << " T=" << t << " p=" << p
+                          << " order=" << scratch.order.size() << std::endl;
+            }
+        }
+    }
+}
+
+TEST(StatefulSpeculativeSamplingR5, ComputeProbs_ManyNonEmptyBlocks_MatchOracle) {
+    std::mt19937 gen(9);
+    Scratch scratch;
+    ProbRow row;
+    const size_t vocab = 20000;
+    const size_t all = std::numeric_limits<size_t>::max();
+    std::vector<float> logits(vocab, -std::numeric_limits<float>::infinity());
+    for (size_t i = 0; i < vocab; i += 17) {
+        logits[i] = -static_cast<float>(gen() % 100u) / 8.0f;
+    }
+    oracle_expect_probs(logits, vocab, r5_params(1.0, all, 1.0), row, scratch, "sparse");
+    for (size_t i = 0; i < vocab; ++i) {
+        logits[i] = -static_cast<float>(gen() % 100u) / 8.0f;
+    }
+    oracle_expect_probs(logits, vocab, r5_params(1.0, all, 1.0), row, scratch, "dense");
+    for (size_t stride : {size_t(16), size_t(33), size_t(64), size_t(97)}) {
+        std::vector<float> sparse(vocab, -std::numeric_limits<float>::infinity());
+        for (size_t i = 0; i < vocab; i += stride) {
+            sparse[i] = -static_cast<float>(i % 13);
+        }
+        oracle_expect_probs(sparse, vocab, r5_params(1.0, all, 1.0), row, scratch, "stride");
+        for (double ui : {0.0, 0.25, 0.5, 0.75, 0.999999}) {
+            const size_t id = sample_from(row, ui);
+            EXPECT_GT(row.prob[id], 0.0) << "stride " << stride;
+        }
     }
 }

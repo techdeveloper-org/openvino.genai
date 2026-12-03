@@ -73,6 +73,15 @@ jobs:
           t = re.sub(r'(?ms)^license-files\s*=.*?(?=^[a-zA-Z_-]+\s*=|\Z)', '', t)
           t = re.sub(r'(?m)^\s*"License ::.*?\n', '', t)
           p.write_text(t, encoding="utf-8")
+
+          ext = pathlib.Path("thirdparty/openvino_tokenizers/src/ov_extension.cpp")
+          et = ext.read_text(encoding="utf-8")
+          if "openvino/frontend/onnx/extension/conversion.hpp" in et:
+              et = et.replace("#include <openvino/frontend/onnx/extension/conversion.hpp>", "")
+              et = et.replace("#include <openvino/frontend/tensorflow/extension/conversion.hpp>", "")
+              et = et.replace("OPENVINO_TOKENIZERS_TENSORFLOW_CONVERSION_EXTENSIONS,", "")
+              et = re.sub(r'\s*OPENVINO_TOKENIZERS_ONNX_CONVERSION_EXTENSIONS\b', '', et)
+              ext.write_text(et, encoding="utf-8")
           '@ | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip wheel ./thirdparty/openvino_tokenizers --no-build-isolation --no-deps --wheel-dir dist

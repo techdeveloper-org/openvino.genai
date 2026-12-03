@@ -52,7 +52,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build openvino-genai and openvino-tokenizers wheels
+      - name: Build openvino-tokenizers and openvino-genai wheels
         shell: pwsh
         run: |
           $cmakeDir = (Get-ChildItem -Path ov_sdk -Filter "OpenVINOConfig.cmake" -Recurse | Select-Object -First 1).DirectoryName
@@ -60,9 +60,9 @@ jobs:
           $env:OpenVINO_DIR = $cmakeDir
           $env:CMAKE_GENERATOR = "Ninja"
           New-Item -ItemType Directory -Path dist -Force | Out-Null
-          python -m pip wheel . --no-build-isolation --no-deps --wheel-dir dist
-          python -c "import re, pathlib; p = pathlib.Path('thirdparty/openvino_tokenizers/pyproject.toml'); p.write_text(re.sub(r'license\s*=\s*\{[^}]+\}', 'license = \"Apache-2.0\"', p.read_text(encoding='utf-8')), encoding='utf-8')"
+          python -c "import re, pathlib; p = pathlib.Path('thirdparty/openvino_tokenizers/pyproject.toml'); t = p.read_text(encoding='utf-8'); t = re.sub(r'(?ms)^license\s*=\s*\{.*?\}\s*$', 'license = \"Apache-2.0\"', t); t = re.sub(r'(?ms)^license-files\s*=\s*\[.*?\]\s*$', '', t); p.write_text(t, encoding='utf-8')"
           python -m pip wheel ./thirdparty/openvino_tokenizers --no-build-isolation --no-deps --wheel-dir dist
+          python -m pip wheel . --no-build-isolation --no-deps --wheel-dir dist
           Get-ChildItem dist
 
       - name: Upload wheel artifact

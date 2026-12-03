@@ -40,17 +40,19 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path ov_sdk -Force | Out-Null
-          if ("${{ inputs.openvino_run_id }}" -ne "") {
-            gh run download "${{ inputs.openvino_run_id }}" -R techdeveloper-org/openvino -n openvino-cpp-sdk-win -D ov_sdk
-          } else {
-            $url = "https://storage.openvinotoolkit.org/repositories/openvino/packages/2026.4/windows/openvino_toolkit_windows_2026.4.0.21453.a8744fb4967_x86_64.zip"
-            Invoke-WebRequest -Uri $url -OutFile ov_sdk.zip
-            Expand-Archive -Path ov_sdk.zip -DestinationPath ov_sdk -Force
+          $runId = "${{ inputs.openvino_run_id }}"
+          if ([string]::IsNullOrWhiteSpace($runId)) {
+            $runId = (gh run list -R techdeveloper-org/openvino -w build-windows-wheel.yml -s success -L 1 --json databaseId -q ".[0].databaseId")
           }
+          if ([string]::IsNullOrWhiteSpace($runId)) {
+            Write-Error "No successful techdeveloper-org/openvino build-windows-wheel.yml run found."
+            exit 1
+          }
+          gh run download "$runId" -R techdeveloper-org/openvino -n openvino-cpp-sdk-win -D ov_sdk
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build openvino-genai wheel
+      - name: Build openvino-genai and openvino-tokenizers wheels
         shell: pwsh
         run: |
           $cmakeDir = (Get-ChildItem -Path ov_sdk -Filter "OpenVINOConfig.cmake" -Recurse | Select-Object -First 1).DirectoryName
@@ -59,6 +61,7 @@ jobs:
           $env:CMAKE_GENERATOR = "Ninja"
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           python -m pip wheel . --no-build-isolation --no-deps --wheel-dir dist
+          python -c "import re, pathlib; p = pathlib.Path('thirdparty/openvino_tokenizers/pyproject.toml'); p.write_text(re.sub(r'license\s*=\s*\{[^}]+\}', 'license = \"Apache-2.0\"', p.read_text(encoding='utf-8')), encoding='utf-8')"
           python -m pip wheel ./thirdparty/openvino_tokenizers --no-build-isolation --no-deps --wheel-dir dist
           Get-ChildItem dist
 

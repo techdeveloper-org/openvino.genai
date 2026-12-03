@@ -77,7 +77,7 @@ jobs:
           ext = pathlib.Path("thirdparty/openvino_tokenizers/src/ov_extension.cpp")
           et = ext.read_text(encoding="utf-8")
           if "openvino/frontend/onnx/extension/conversion.hpp" in et:
-              ops = [l.strip().rstrip(",") for l in et.splitlines() if "std::make_shared<ov::OpExtension<" in l]
+              ops = [re.sub(r'\s+', ' ', m.group(0)) for m in re.finditer(r'std::make_shared<ov::OpExtension<[^>]+>>\(\)', et)]
               ext.write_text(
                   '#include "contrib_string_ops.hpp"\n#include "tokenizer.hpp"\n#include "numeric_to_string.hpp"\n'
                   'OPENVINO_CREATE_EXTENSIONS(std::vector<ov::Extension::Ptr>({\n' + ",\n".join(ops) + '\n}));\n',

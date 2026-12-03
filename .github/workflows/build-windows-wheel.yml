@@ -71,6 +71,7 @@ jobs:
           t = p.read_text(encoding="utf-8")
           t = re.sub(r'(?ms)^license\s*=.*?(?=^[a-zA-Z_-]+\s*=|\Z)', 'license = "Apache-2.0"\n', t)
           t = re.sub(r'(?ms)^license-files\s*=.*?(?=^[a-zA-Z_-]+\s*=|\Z)', '', t)
+          t = re.sub(r'(?m)^\s*"License ::.*?\n', '', t)
           p.write_text(t, encoding="utf-8")
           '@ | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

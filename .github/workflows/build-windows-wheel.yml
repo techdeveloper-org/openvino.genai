@@ -59,11 +59,12 @@ jobs:
           $env:CMAKE_GENERATOR = "Ninja"
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           python -m pip wheel . --no-build-isolation --no-deps --wheel-dir dist
+          python -m pip wheel ./thirdparty/openvino_tokenizers --no-build-isolation --no-deps --wheel-dir dist
           Get-ChildItem dist
 
       - name: Upload wheel artifact
         uses: actions/upload-artifact@v4
         with:
           name: openvino-genai-win-cp313
-          path: dist/openvino_genai-*.whl
+          path: dist/*.whl
           retention-days: 14

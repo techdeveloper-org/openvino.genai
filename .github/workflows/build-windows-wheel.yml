@@ -77,10 +77,12 @@ jobs:
           ext = pathlib.Path("thirdparty/openvino_tokenizers/src/ov_extension.cpp")
           et = ext.read_text(encoding="utf-8")
           if "openvino/frontend/onnx/extension/conversion.hpp" in et:
-              et = re.sub(r'#include <openvino/frontend/(onnx|tensorflow)/extension/conversion\.hpp>', '', et)
-              et = re.sub(r'(?ms)^#define OPENVINO_TOKENIZERS_ONNX_CONVERSION_EXTENSIONS.*?// clang-format off', '// clang-format off', et)
-              et = re.sub(r',\s*OPENVINO_TOKENIZERS_(?:TENSORFLOW|ONNX)_CONVERSION_EXTENSIONS', '', et)
-              ext.write_text(et, encoding="utf-8")
+              ops = [l.strip().rstrip(",") for l in et.splitlines() if "std::make_shared<ov::OpExtension<" in l]
+              ext.write_text(
+                  '#include "contrib_string_ops.hpp"\n#include "tokenizer.hpp"\n#include "numeric_to_string.hpp"\n'
+                  'OPENVINO_CREATE_EXTENSIONS(std::vector<ov::Extension::Ptr>({\n' + ",\n".join(ops) + '\n}));\n',
+                  encoding="utf-8",
+              )
           '@ | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip wheel ./thirdparty/openvino_tokenizers --no-build-isolation --no-deps --wheel-dir dist

@@ -7,6 +7,11 @@ on:
         description: 'Optional techdeveloper-org/openvino workflow run ID for ov_install SDK'
         required: false
         default: ''
+      tokenizers_only:
+        description: 'Build only openvino-tokenizers wheel'
+        required: false
+        type: boolean
+        default: false
   push:
     branches:
       - piyushmakhijabranch
@@ -60,9 +65,21 @@ jobs:
           $env:OpenVINO_DIR = $cmakeDir
           $env:CMAKE_GENERATOR = "Ninja"
           New-Item -ItemType Directory -Path dist -Force | Out-Null
-          python -c "import re, pathlib; p = pathlib.Path('thirdparty/openvino_tokenizers/pyproject.toml'); t = p.read_text(encoding='utf-8'); t = re.sub(r'(?ms)^license\s*=\s*\{.*?\}\s*$', 'license = \"Apache-2.0\"', t); t = re.sub(r'(?ms)^license-files\s*=\s*\[.*?\]\s*$', '', t); p.write_text(t, encoding='utf-8')"
+          @'
+          import re, pathlib
+          p = pathlib.Path("thirdparty/openvino_tokenizers/pyproject.toml")
+          t = p.read_text(encoding="utf-8")
+          t = re.sub(r'(?ms)^license\s*=.*?(?=^[a-zA-Z_-]+\s*=|\Z)', 'license = "Apache-2.0"\n', t)
+          t = re.sub(r'(?ms)^license-files\s*=.*?(?=^[a-zA-Z_-]+\s*=|\Z)', '', t)
+          p.write_text(t, encoding="utf-8")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip wheel ./thirdparty/openvino_tokenizers --no-build-isolation --no-deps --wheel-dir dist
-          python -m pip wheel . --no-build-isolation --no-deps --wheel-dir dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ("${{ inputs.tokenizers_only }}" -ne "true") {
+            python -m pip wheel . --no-build-isolation --no-deps --wheel-dir dist
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           Get-ChildItem dist
 
       - name: Upload wheel artifact

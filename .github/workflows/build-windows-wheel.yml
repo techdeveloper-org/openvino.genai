@@ -81,7 +81,7 @@ jobs:
               body = re.sub(r',\s*OPENVINO_TOKENIZERS_(?:TENSORFLOW|ONNX)_CONVERSION_EXTENSIONS', '', body)
               assert "StringTensorPack" in body and "CONVERSION_EXTENSIONS" not in body
               ext.write_text(
-                  '#include "contrib_string_ops.hpp"\n#include "tokenizer.hpp"\n#include "numeric_to_string.hpp"\n\n' + body,
+                  '#include <openvino/core/op_extension.hpp>\n#include "contrib_string_ops.hpp"\n#include "tokenizer.hpp"\n#include "numeric_to_string.hpp"\n\n' + body,
                   encoding="utf-8",
               )
           '@ | python -

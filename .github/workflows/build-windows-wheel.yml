@@ -77,10 +77,11 @@ jobs:
           ext = pathlib.Path("thirdparty/openvino_tokenizers/src/ov_extension.cpp")
           et = ext.read_text(encoding="utf-8")
           if "openvino/frontend/onnx/extension/conversion.hpp" in et:
-              ops = [re.sub(r'\s+', ' ', m.group(0)) for m in re.finditer(r'std::make_shared<ov::OpExtension<[^>]+>>\(\)', et)]
+              body = et[et.index("OPENVINO_CREATE_EXTENSIONS("):]
+              body = re.sub(r',\s*OPENVINO_TOKENIZERS_(?:TENSORFLOW|ONNX)_CONVERSION_EXTENSIONS', '', body)
+              assert "StringTensorPack" in body and "CONVERSION_EXTENSIONS" not in body
               ext.write_text(
-                  '#include "contrib_string_ops.hpp"\n#include "tokenizer.hpp"\n#include "numeric_to_string.hpp"\n'
-                  'OPENVINO_CREATE_EXTENSIONS(std::vector<ov::Extension::Ptr>({\n' + ",\n".join(ops) + '\n}));\n',
+                  '#include "contrib_string_ops.hpp"\n#include "tokenizer.hpp"\n#include "numeric_to_string.hpp"\n\n' + body,
                   encoding="utf-8",
               )
           '@ | python -

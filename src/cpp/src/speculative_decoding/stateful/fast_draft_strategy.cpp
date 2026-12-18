@@ -10,8 +10,22 @@
 #include "openvino/genai/text_streamer.hpp"
 #include "openvino/runtime/core.hpp"
 #include "speculative_decoding/stateful/fast_draft_sampling.hpp"
+#include <cstdio>
+#include <cstdlib>
 
 namespace ov::genai {
+namespace {
+
+// Set ARC_SPEC_DEBUG=1 to trace the draft/verify token flow per iteration on stderr.
+bool spec_debug_enabled() {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("ARC_SPEC_DEBUG");
+        return raw != nullptr && raw[0] == '1';
+    }();
+    return enabled;
+}
+
+}  // namespace
 template<class... Ts> struct overloaded : Ts... {using Ts::operator()...;};
 template<class... Ts> overloaded(Ts...) -> overloaded<Ts...>;
 
@@ -439,6 +453,12 @@ EncodedResults StatefulSpeculativeLLMPipeline::generate_tokens(const EncodedInpu
                                                                StreamerVariant streamer) {
     ManualTimer generate_timer("StatefulSpeculativeLLMPipeline::generate_tokens(EncodedInputs)");
     generate_timer.start();
+    if (spec_debug_enabled()) {
+        std::fprintf(stderr, "[spec] generate_tokens entry: chat_active=%d greedy=%d max_new=%d\n",
+                     static_cast<int>(m_is_chat_active),
+                     static_cast<int>(config.is_greedy_decoding()),
+                     static_cast<int>(config.get_max_new_tokens()));
+    }
     ov::Tensor input_ids;
     ov::Tensor attention_mask;
 
@@ -574,6 +594,8 @@ EncodedResults StatefulSpeculativeLLMPipeline::generate_tokens(const EncodedInpu
     // Last generated token by draft model needs to be prepended before next run if it is accepted
     // by the main model! So it will get into the kvcache of the draft model.
     int64_t draft_prefix_token = -1;
+    // Set when a validated greedy block contained an EOS/stop token: the output must stop there.
+    bool greedy_stop_hit = false;
     while (m_main_request->can_infer() && (streaming_status == ov::genai::StreamingStatus::RUNNING)) {
         iteration_timer.start();
 
@@ -718,6 +740,37 @@ EncodedResults StatefulSpeculativeLLMPipeline::generate_tokens(const EncodedInpu
             }
             validated_tokens.assign(ref_tokens.begin(),
                                     ref_tokens.end() - (candidates.size() - accepted_tokens_number));
+            // A greedy block is validated as a whole, so it can contain an EOS/stop token with more
+            // accepted tokens after it. Without trimming here, that tail reaches the output and the
+            // loop keeps generating past the end of the turn (measured: the model answered, emitted
+            // <|im_end|>, and the accepted tail degraded into a repeated prompt in a foreign turn
+            // format). The stochastic branch already handles this via plan_commit; mirror it here.
+            if (!validated_tokens.empty()) {
+                auto greedy_stop_it = std::find_if(validated_tokens.begin(), validated_tokens.end(),
+                    [&config](int64_t token) {
+                        return (!config.ignore_eos && token == config.eos_token_id) ||
+                               config.stop_token_ids.count(token) > 0;
+                    });
+                if (greedy_stop_it != validated_tokens.end()) {
+                    validated_tokens.erase(greedy_stop_it, validated_tokens.end());
+                    greedy_stop_hit = true;
+                    if (!validated_tokens.empty()) {
+                        out_token = validated_tokens.back();
+                    }
+                }
+            }
+            if (spec_debug_enabled()) {
+                std::fprintf(stderr, "[spec] candidates:");
+                for (const auto token : candidates) {
+                    std::fprintf(stderr, " %lld", static_cast<long long>(token));
+                }
+                std::fprintf(stderr, " | ref:");
+                for (const auto token : ref_tokens) {
+                    std::fprintf(stderr, " %lld", static_cast<long long>(token));
+                }
+                std::fprintf(stderr, " | accepted=%zu out=%lld\n",
+                             accepted_tokens_number, static_cast<long long>(out_token));
+            }
         }
 
         auto mismatched_candidates = candidates.size() - accepted_tokens_number;
@@ -773,7 +826,15 @@ EncodedResults StatefulSpeculativeLLMPipeline::generate_tokens(const EncodedInpu
             m_sd_metrics.clean_up();
         }
 
+        if (greedy_stop_hit && validated_tokens.empty()) {
+            // The stop token opened the block: nothing left to emit, end the turn.
+            streaming_status = ov::genai::StreamingStatus::STOP;
+            continue;
+        }
         streaming_status = stream_generated_tokens(streamer_ptr, validated_tokens);
+        if (greedy_stop_hit) {
+            streaming_status = ov::genai::StreamingStatus::STOP;
+        }
         results.tokens[0].insert(results.tokens[0].end(), validated_tokens.begin(), validated_tokens.end());
 
         iteration_timer.end();
@@ -804,6 +865,11 @@ EncodedResults StatefulSpeculativeLLMPipeline::generate_tokens(const EncodedInpu
         m_candidates_num = config.num_assistant_tokens.value();
         m_draft_request->reset_state();
         m_main_request->reset_state();
+        if (spec_debug_enabled()) {
+            std::fprintf(stderr, "[spec] end-of-call reset done\n");
+        }
+    } else if (spec_debug_enabled()) {
+        std::fprintf(stderr, "[spec] WARNING: chat_active=true, state NOT reset between calls\n");
     }
 
     generate_timer.end();

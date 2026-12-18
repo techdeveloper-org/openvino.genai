@@ -1,3 +1,4 @@
+#include <cstdio>
 // Copyright (C) 2023-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
@@ -261,9 +262,12 @@ ov::genai::LLMPipeline::LLMPipeline(
     std::shared_ptr<ov::Model> model = utils::read_model(models_path, properties);
 
     const auto generation_config = utils::from_config_json_if_exists(models_path);
+    if (std::getenv("OVDBG")) { std::fprintf(stderr, "[ovdbg] ctor-A: read_model done, stateful?%d draft?%d backend=%s\n", (int)should_use_stateful_pipeline(is_npu_requested, has_draft_model, attention_backend, model, properties), (int)has_draft_model, attention_backend.c_str()); }
     if (should_use_stateful_pipeline(is_npu_requested, has_draft_model, attention_backend, model, properties)) {
         m_pimpl = StatefulPipeline::create(model, tokenizer, device, properties, generation_config, models_path);
     } else if (utils::explicitly_requires_paged_attention(user_properties)) {
+        if (std::getenv("OVDBG")) { std::fprintf(stderr, "[ovdbg] ctor: entering CB adapter branch\n"); }
+"); }
         // If CB is invoked explicitly, create CB adapter as is and re-throw in case if internal issues
         auto [device_properties, scheduler_config] = utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
         m_pimpl = std::make_unique<ContinuousBatchingAdapter>(model, tokenizer, scheduler_config, device, device_properties, generation_config, models_path);
@@ -283,7 +287,15 @@ ov::genai::LLMPipeline::LLMPipeline(
     if (m_pimpl == nullptr) {
         // FIXME: Switch to StatefulPipeline::create after resolving issues
         //        with GPU and CPU for StatefulSpeculativeLLMPipeline
-        m_pimpl = std::make_unique<StatefulLLMPipeline>(model, tokenizer, device, properties, generation_config);
+        // The Stateful pipeline supports neither a draft model nor the scheduler config: leaving
+        // them in the properties makes the device plugin abort with "Option not found:
+        // scheduler_config" and silently ignores the draft. Strip both so the fallback stays
+        // functional for every property combination.
+        auto fallback_properties = properties;
+        fallback_properties.erase(utils::DRAFT_MODEL_ARG_NAME);
+        auto [fallback_device_properties, fallback_scheduler_config] =
+            utils::extract_scheduler_config(fallback_properties);
+        m_pimpl = std::make_unique<StatefulLLMPipeline>(model, tokenizer, device, fallback_device_properties, generation_config);
     }
 
     utils::log_attention_backend(m_pimpl->get_attention_backend());
@@ -320,9 +332,12 @@ ov::genai::LLMPipeline::LLMPipeline(
     erase_gguf_tokenizer_metadata(model);
 
     const auto generation_config = utils::from_config_json_if_exists(models_path);
+    if (std::getenv("OVDBG")) { std::fprintf(stderr, "[ovdbg] ctor-A: read_model done, stateful?%d draft?%d backend=%s\n", (int)should_use_stateful_pipeline(is_npu_requested, has_draft_model, attention_backend, model, properties), (int)has_draft_model, attention_backend.c_str()); }
     if (should_use_stateful_pipeline(is_npu_requested, has_draft_model, attention_backend, model, properties)) {
         m_pimpl = StatefulPipeline::create(model, tokenizer, device, properties, generation_config, models_path);
     } else if (utils::explicitly_requires_paged_attention(user_properties)) {
+        if (std::getenv("OVDBG")) { std::fprintf(stderr, "[ovdbg] ctor: entering CB adapter branch\n"); }
+"); }
         // If CB is invoked explicitly, create CB adapter as is and re-throw in case if internal issues
         auto [device_properties, scheduler_config] = utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
         m_pimpl = std::make_unique<ContinuousBatchingAdapter>(model, tokenizer, scheduler_config, device, device_properties, generation_config, models_path);
@@ -343,7 +358,15 @@ ov::genai::LLMPipeline::LLMPipeline(
     if (m_pimpl == nullptr) {
         // FIXME: Switch to StatefulPipeline::create after resolving issues
         //        with GPU and CPU for StatefulSpeculativeLLMPipeline
-        m_pimpl = std::make_unique<StatefulLLMPipeline>(model, tokenizer, device, properties, generation_config);
+        // The Stateful pipeline supports neither a draft model nor the scheduler config: leaving
+        // them in the properties makes the device plugin abort with "Option not found:
+        // scheduler_config" and silently ignores the draft. Strip both so the fallback stays
+        // functional for every property combination.
+        auto fallback_properties = properties;
+        fallback_properties.erase(utils::DRAFT_MODEL_ARG_NAME);
+        auto [fallback_device_properties, fallback_scheduler_config] =
+            utils::extract_scheduler_config(fallback_properties);
+        m_pimpl = std::make_unique<StatefulLLMPipeline>(model, tokenizer, device, fallback_device_properties, generation_config);
     }
 
     utils::log_attention_backend(m_pimpl->get_attention_backend());
@@ -375,6 +398,8 @@ ov::genai::LLMPipeline::LLMPipeline(
             properties,
             generation_config);
     } else if (utils::explicitly_requires_paged_attention(user_properties)) {
+        if (std::getenv("OVDBG")) { std::fprintf(stderr, "[ovdbg] ctor: entering CB adapter branch\n"); }
+"); }
         // If CB is invoked explicitly, create CB adapter as is and re-throw in case if internal issues
         auto [device_properties, scheduler_config] = utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
         m_pimpl = std::make_unique<ContinuousBatchingAdapter>(model, tokenizer, scheduler_config, device, device_properties, generation_config);
@@ -395,11 +420,19 @@ ov::genai::LLMPipeline::LLMPipeline(
     if (m_pimpl == nullptr) {
         // FIXME: Switch to StatefulPipeline::create after resolving issues
         //        with GPU and CPU for StatefulSpeculativeLLMPipeline
+        // The Stateful pipeline supports neither a draft model nor the scheduler config: leaving
+        // them in the properties makes the device plugin abort with "Option not found:
+        // scheduler_config" and silently ignores the draft. Strip both so the fallback stays
+        // functional for every property combination.
+        auto fallback_properties = properties;
+        fallback_properties.erase(utils::DRAFT_MODEL_ARG_NAME);
+        auto [fallback_device_properties, fallback_scheduler_config] =
+            utils::extract_scheduler_config(fallback_properties);
         m_pimpl = std::make_unique<StatefulLLMPipeline>(
             model,
             tokenizer,
             device,
-            properties,
+            fallback_device_properties,
             generation_config);
     }
 

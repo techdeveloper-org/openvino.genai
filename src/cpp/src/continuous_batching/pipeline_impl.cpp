@@ -184,6 +184,10 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
         filtered_properties.fork().erase("sampler_num_threads");  // do not use iterator sampler_num_threads_it because
                                                                   // a forked container may not be the same container
     }
+    // The scheduler config is consumed by the pipeline itself and must never reach the device
+    // plugin: the plugin aborts with "Option not found: scheduler_config" (measured when a draft
+    // model carries it through the speculative-decoding property chain).
+    filtered_properties.fork().erase("scheduler_config");
 
     ov::CompiledModel compiled_model = utils::singleton_core().compile_model(model, device, *filtered_properties);
     std::vector<std::string> execution_devices = compiled_model.get_property(ov::execution_devices);

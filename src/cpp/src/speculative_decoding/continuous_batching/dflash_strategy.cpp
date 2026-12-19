@@ -659,6 +659,10 @@ void ContinuousBatchingPipeline::DFlashDecodingImpl::step() {
     const auto num_generated_tokens = m_main_pipeline->get_processed_tokens_per_iteration();
     if (num_generated_tokens > 0) {
         raw_perf_counters.m_token_infer_durations.emplace_back(step_microsec_duration);
+        // SDPerfMetrics::evaluate_statistics derives TTFT/TPOT/latency from
+        // m_durations; without it every statistic degrades to the empty-vector
+        // sentinel mean of -1 and reports as a fake measurement downstream.
+        raw_perf_counters.m_durations.emplace_back(step_microsec_duration);
         raw_perf_counters.m_inference_durations[0] += MicroSeconds(step_microsec_duration);
         raw_perf_counters.m_new_token_times.emplace_back(main_end);
         raw_perf_counters.m_batch_sizes.emplace_back(num_generated_tokens);
